@@ -1,0 +1,17 @@
+[package]
+name = "ocean-ui"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "ocean-ui"
+path = "src/main.rs"
+
+[dependencies]
+ocean-core = { path = "../ocean-core" }
+ocean-orchestrator = { path = "../ocean-orchestrator" }
+gpui = "0.2.2"
+anyhow = { workspace = true }
+chrono = { workspace = true }
+tokio = { workspace = true, features = ["rt"] }
+uuid = { workspace = true }

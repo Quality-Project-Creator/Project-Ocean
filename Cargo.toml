@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ocean-core",
+    "crates/ocean-acp",
+    "crates/ocean-orchestrator",
+    "crates/ocean-cli",
+    "crates/ocean-ui",
+    "crates/ocean-mock-agent",
+]
+# ocean-ui is excluded so headless machines can build/test without GPUI's system libraries.
+default-members = [
+    "crates/ocean-core",
+    "crates/ocean-acp",
+    "crates/ocean-orchestrator",
+    "crates/ocean-cli",
+    "crates/ocean-mock-agent",
+]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+thiserror = "2"
+anyhow = "1"
+tokio = { version = "1", features = ["sync", "time", "macros", "rt"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }

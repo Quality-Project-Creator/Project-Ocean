@@ -1,0 +1,16 @@
+[package]
+name = "ocean-acp"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ocean_acp"
+path = "src/lib.rs"
+
+[dependencies]
+agent-client-protocol = "5.6.1"
+ocean-core = { path = "../ocean-core" }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "process"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+uuid = { workspace = true }

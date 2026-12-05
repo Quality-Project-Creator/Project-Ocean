@@ -1,0 +1,263 @@
+//! Domain model: projects, agents, tasks and the results they produce.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Role an agent plays when working on a task.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    Orchestrator,
+    Coder,
+    Verifier,
+    Docs,
+}
+
+/// Lifecycle of a task inside the orchestrator.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    #[default]
+    Pending,
+    Queued,
+    Running,
+    AwaitingCompletion,
+    Verifying,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl TaskState {
+    /// `true` once the task will never be scheduled again.
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            TaskState::Completed | TaskState::Failed | TaskState::Cancelled
+        )
+    }
+}
+
+/// A unit of work dispatched to a sub-agent.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Task {
+    pub id: Uuid,
+    pub title: String,
+    pub prompt: String,
+    pub role: Role,
+    pub batch: u32,
+    pub depends_on: Vec<Uuid>,
+    pub write_paths: Vec<PathBuf>,
+    pub state: TaskState,
+    pub attempts: u32,
+    pub max_attempts: u32,
+    pub session_id: Option<String>,
+    pub result: Option<TaskResult>,
+    pub verification: Option<VerificationResult>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Task {
+    /// New pending task in batch 1 with the default retry budget; the planner
+    /// overwrites `batch`, `depends_on` and `write_paths` as needed.
+    pub fn new(title: impl Into<String>, prompt: impl Into<String>, role: Role) -> Self {
+        let now = Utc::now();
+        Self {
+            id: Uuid::new_v4(),
+            title: title.into(),
+            prompt: prompt.into(),
+            role,
+            batch: 1,
+            depends_on: Vec::new(),
+            write_paths: Vec::new(),
+            state: TaskState::default(),
+            attempts: 0,
+            max_attempts: 3,
+            session_id: None,
+            result: None,
+            verification: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// Move the task to `state` and refresh `updated_at`.
+    pub fn set_state(&mut self, state: TaskState) {
+        self.state = state;
+        self.updated_at = Utc::now();
+    }
+}
+
+/// What a sub-agent reported when its session ended.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct TaskResult {
+    pub summary: String,
+    pub reported_complete: bool,
+    pub probes: u32,
+}
+
+/// Verdict of the verifier agent auditing a finished task.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct VerificationResult {
+    pub passed: bool,
+    pub issues: Vec<String>,
+    pub raw: String,
+}
+
+/// How to launch one ACP agent: command, arguments and environment.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentConfig {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub cwd: Option<PathBuf>,
+    pub builtin: bool,
+}
+
+impl AgentConfig {
+    /// User-defined agent with no description, arguments or environment.
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        command: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            builtin: false,
+        }
+    }
+}
+
+/// A project: a root directory plus the agents configured for it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Project {
+    pub id: Uuid,
+    pub name: String,
+    pub root: PathBuf,
+    pub created_at: DateTime<Utc>,
+    pub agents: Vec<AgentConfig>,
+}
+
+impl Project {
+    /// New project with no agents configured.
+    pub fn new(name: impl Into<String>, root: impl Into<PathBuf>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            root: root.into(),
+            created_at: Utc::now(),
+            agents: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fully_populated_task() -> Task {
+        let mut task = Task::new("add parser", "implement the parser", Role::Coder);
+        task.batch = 2;
+        task.depends_on = vec![Uuid::new_v4()];
+        task.write_paths = vec![PathBuf::from("src/parser.rs"), PathBuf::from("src/ast")];
+        task.attempts = 1;
+        task.session_id = Some("session-1".to_string());
+        task.result = Some(TaskResult {
+            summary: "parser done".to_string(),
+            reported_complete: true,
+            probes: 2,
+        });
+        task.verification = Some(VerificationResult {
+            passed: false,
+            issues: vec!["missing test for empty input".to_string()],
+            raw: "{\"passed\":false}".to_string(),
+        });
+        task.set_state(TaskState::Verifying);
+        task
+    }
+
+    #[test]
+    fn task_round_trips_through_json() {
+        let task = fully_populated_task();
+        let json = serde_json::to_string(&task).unwrap();
+        assert_eq!(serde_json::from_str::<Task>(&json).unwrap(), task);
+    }
+
+    #[test]
+    fn every_task_state_round_trips_in_snake_case() {
+        let cases = [
+            (TaskState::Pending, "pending"),
+            (TaskState::Queued, "queued"),
+            (TaskState::Running, "running"),
+            (TaskState::AwaitingCompletion, "awaiting_completion"),
+            (TaskState::Verifying, "verifying"),
+            (TaskState::Completed, "completed"),
+            (TaskState::Failed, "failed"),
+            (TaskState::Cancelled, "cancelled"),
+        ];
+        for (state, name) in cases {
+            let quoted = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&state).unwrap(), quoted);
+            assert_eq!(serde_json::from_str::<TaskState>(&quoted).unwrap(), state);
+
+            let mut task = Task::new("t", "p", Role::Coder);
+            task.set_state(state);
+            let json = serde_json::to_string(&task).unwrap();
+            assert_eq!(serde_json::from_str::<Task>(&json).unwrap(), task);
+        }
+    }
+
+    #[test]
+    fn roles_serialize_in_snake_case() {
+        for (role, name) in [
+            (Role::Orchestrator, "orchestrator"),
+            (Role::Coder, "coder"),
+            (Role::Verifier, "verifier"),
+            (Role::Docs, "docs"),
+        ] {
+            let quoted = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&role).unwrap(), quoted);
+            assert_eq!(serde_json::from_str::<Role>(&quoted).unwrap(), role);
+        }
+    }
+
+    #[test]
+    fn project_with_agents_round_trips_through_json() {
+        let mut project = Project::new("Demo", "/tmp/demo");
+        let mut agent = AgentConfig::new("custom", "Custom agent", "my-agent");
+        agent.description = "user configured".to_string();
+        agent.args = vec!["--acp".to_string()];
+        agent.env.insert("API_KEY".to_string(), "secret".to_string());
+        agent.cwd = Some(PathBuf::from("/tmp/demo"));
+        agent.builtin = true;
+        project.agents.push(agent);
+        project.agents.push(AgentConfig::new("other", "Other", "other"));
+
+        let json = serde_json::to_string(&project).unwrap();
+        assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), project);
+    }
+
+    #[test]
+    fn terminal_states_are_reported() {
+        assert!(TaskState::Completed.is_terminal());
+        assert!(TaskState::Failed.is_terminal());
+        assert!(TaskState::Cancelled.is_terminal());
+        assert!(!TaskState::Pending.is_terminal());
+        assert!(!TaskState::AwaitingCompletion.is_terminal());
+        assert_eq!(TaskState::default(), TaskState::Pending);
+    }
+}

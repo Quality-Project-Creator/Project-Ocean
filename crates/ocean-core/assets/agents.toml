@@ -1,0 +1,125 @@
+# Built-in ACP agent presets for Project Ocean.
+#
+# Every entry is a ready-made agent that speaks ACP over stdio: `command` is
+# the executable, `args` its arguments. Launch commands were verified against
+# the official ACP registry (see `ACP_REGISTRY_URL`) or the vendor docs; do not
+# edit them without re-verifying.
+#
+# `env` is deliberately empty everywhere: credentials are never shipped here.
+# Anything an agent needs before it can run (install step, login, API key) is
+# spelled out in `description` so the UI can show it.
+#
+# `args`, `env`, `cwd` and `builtin` are optional; `builtin` is derived from
+# the file an entry comes from and is ignored if written here.
+
+[[agents]]
+id = "claude-acp"
+name = "Claude Agent"
+description = "官方 Claude Agent SDK 的 ACP 适配器。需要 Node（npx）；也可用 GitHub Release 的 claude-agent-acp 独立二进制（无需 Node）。需要登录 Claude Code（Pro/Max）或设置 ANTHROPIC_API_KEY。"
+command = "npx"
+args = ["-y", "@agentclientprotocol/claude-agent-acp"]
+
+[[agents]]
+id = "codex-acp"
+name = "Codex"
+description = "OpenAI Codex CLI 的官方 ACP stdio 适配器（包内自带兼容的 @openai/codex）。需要 Node（npx）；也可 npm i -g 后直接运行 codex-acp。需要 ChatGPT 登录，或设置 CODEX_API_KEY / OPENAI_API_KEY。"
+command = "npx"
+args = ["-y", "@agentclientprotocol/codex-acp"]
+
+[[agents]]
+id = "gemini"
+name = "Gemini CLI"
+description = "Google 的 ACP 参考实现。需要先 npm i -g @google/gemini-cli（或改用 npx -y @google/gemini-cli --acp）。需要 Google 登录、GEMINI_API_KEY 或 Vertex AI 凭据。"
+command = "gemini"
+args = ["--acp"]
+
+[[agents]]
+id = "goose"
+name = "goose"
+description = "Block/AAIF 的开源 agent，goose acp 即 stdio ACP server。需要先安装 goose 二进制，并运行 goose configure 配置模型 provider（需要该 provider 的 API key）。"
+command = "goose"
+args = ["acp"]
+
+[[agents]]
+id = "opencode"
+name = "OpenCode"
+description = "开源终端 coding agent 的 ACP 模式，功能与终端一致。需要先安装 opencode 二进制，并配置好模型 provider 凭据。"
+command = "opencode"
+args = ["acp"]
+
+[[agents]]
+id = "cline"
+name = "Cline"
+description = "Cline CLI 的 ACP 模式。需要先 npm i -g cline（或改用 npx -y cline --acp）。可在首个 session 内登录，也可预先设置 CLINE_API_KEY 等环境变量。"
+command = "cline"
+args = ["--acp"]
+
+[[agents]]
+id = "cursor"
+name = "Cursor"
+description = "Cursor CLI 的 ACP stdio server（newline-delimited JSON-RPC）。需要先安装 Cursor CLI（可执行文件名为 cursor-agent）。需要 Cursor 登录：可先运行 agent login，或使用 CURSOR_API_KEY / CURSOR_AUTH_TOKEN。"
+command = "cursor-agent"
+args = ["acp"]
+
+[[agents]]
+id = "kiro"
+name = "Kiro CLI"
+description = "Kiro CLI 内置的 ACP server。需要先安装 kiro-cli，并登录 Kiro 账号（kiro-cli login，或由客户端声明 terminal auth 后走终端登录）。"
+command = "kiro-cli"
+args = ["acp"]
+
+[[agents]]
+id = "qwen-code"
+name = "Qwen Code"
+description = "阿里 Qwen Code 的 ACP 模式。需要先 npm i -g @qwen-code/qwen-code（或改用 npx -y @qwen-code/qwen-code --acp --experimental-skills）。需要模型 provider 的 API key（OpenAI 兼容 provider 可用 OPENAI_API_KEY / OPENAI_BASE_URL / OPENAI_MODEL），也可在 CLI 内用 /auth 登录。"
+command = "qwen"
+args = ["--acp"]
+
+[[agents]]
+id = "junie"
+name = "Junie"
+description = "JetBrains Junie 的 ACP 分发版本。需要先从 JetBrains/junie-acp-release 安装 junie 可执行文件（各平台路径不同）。需要 JetBrains 账号登录（具体认证方式未核实，按交互登录处理）。"
+command = "junie"
+args = ["--acp=true"]
+
+[[agents]]
+id = "github-copilot-cli"
+name = "GitHub Copilot"
+description = "Copilot CLI 的 ACP server（public preview）。需要先 npm i -g @github/copilot（或改用 npx -y @github/copilot --acp）。需要 GitHub Copilot 订阅并登录（具体凭据方式未核实，按交互登录处理）。"
+command = "copilot"
+args = ["--acp"]
+
+[[agents]]
+id = "amp-acp"
+name = "Amp"
+description = "社区维护的 Amp ACP 适配器（非 Amp 官方）。必须先安装 Amp CLI 并执行 amp login；若客户端不继承 shell PATH，需要把 AMP_CLI_PATH 设为 amp 的绝对路径。"
+command = "amp-acp"
+args = []
+
+[[agents]]
+id = "auggie"
+name = "Auggie CLI"
+description = "Augment 的 Auggie CLI，完整兼容 ACP。需要先 npm i -g @augmentcode/auggie（或改用 npx -y @augmentcode/auggie --acp）。需要 Augment 账号认证（具体认证方式未核实，按交互登录处理）。"
+command = "auggie"
+args = ["--acp"]
+
+[[agents]]
+id = "mistral-vibe"
+name = "Mistral Vibe"
+description = "Mistral 终端 coding agent 随包分发的 ACP server。需要先安装 mistral-vibe（uv tool install --python 3.14 mistral-vibe 或官方安装脚本，会同时安装 vibe 与 vibe-acp），并用 vibe 配置好 API key。"
+command = "vibe-acp"
+args = []
+
+[[agents]]
+id = "kimi-code"
+name = "Kimi Code"
+description = "Moonshot Kimi Code CLI 的 ACP stdio server。需要先安装 kimi（官方安装脚本，或改用 npx -y @moonshot-ai/kimi-code acp）。需要在 CLI 内用 /login 登录 Kimi Code OAuth 或 Moonshot 开放平台 API key，登录一次即可复用。"
+command = "kimi"
+args = ["acp"]
+
+[[agents]]
+id = "qoder"
+name = "Qoder CLI"
+description = "Qoder CLI 的 ACP server，客户端复用 CLI 登录态。需要先 npm i -g @qoder-ai/qodercli（或改用 npx -y @qoder-ai/qodercli --acp）；Windows 上可能需要 qoder.cmd。需要 qoder login 浏览器登录，或设置 QODER_PERSONAL_ACCESS_TOKEN。"
+command = "qoder"
+args = ["--acp"]
