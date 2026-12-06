@@ -110,19 +110,40 @@
 
 自审发现的问题当场修掉，然后重新运行验证命令。
 
-## 面向 agent 的文档
+## 面向 agent 的索引（渐进式披露）
 
-当本任务**新增了模块**或**改变了项目结构**时，必须与代码改动在同一次完成中同步更新：
+索引是给 AI agent 用的"工作记忆"：让 agent 不读全仓库就能定位代码、判断改动影响。分四层，只在需要时往下钻。
 
-- 项目根目录的 `AGENTS.md`：项目地图、关键入口、构建/测试/验证命令、约定与跨切面模式。
-- 每个被改动模块目录下的 `INDEX.md`：模块用途、公开 API、依赖（Dependencies）、被谁依赖（Dependents）、接口契约、修改风险（Modification Risk）、任务路由（Task Routing）、如何验证（Tests）。
+- **L0 项目根 `AGENTS.md`**（约 80–150 行）：一句话定位、目录地图、快速导航表、构建与测试命令、约定、架构约束（依赖方向与禁止项）、跨切面模式（错误处理 / 日志 / 并发）、关键环境变量、AI agent 须知；**最后必须**以"Agent 工作流（改代码前必读）"清单结尾。
+- **L1 模块目录 `INDEX.md`**（约 50 行）：一句话用途加 `Status / Fan-in / Fan-out`；必须包含 Dependents（被谁依赖）、Modification Risk、Task Routing、Public API 表、Files 表、Dependencies（依赖谁）、Interface Contract、Tests、Key Decisions。
+- **L2 文件头**：每个源文件顶部写意图（Rust 用 `//!` 模块文档）——这个文件做什么、对外暴露什么、契约与副作用。内部文件 3–5 行即可；只有被跨模块调用的公开 API 文件才写完整契约（前置条件、返回保证、可抛错误、副作用、线程安全）。
+- **L3 行内注释**：只写"为什么"，不重复代码；只标非显然逻辑与业务规则。
 
-读者是**需要快速定位代码的 AI agent**，不是人：优先结构化表格与短行，不要长篇叙述；路径一律相对项目根目录。
+写作规则：
 
-请区分两个文件：
+- 结构化表格优先，禁止长篇叙述；路径一律相对项目根目录。
+- Dependents、Public API、Interface Contract 必须来自真实代码：先 grep 你的函数被谁调用、读真实签名，再写；绝不臆造。
+- 导航优先级：先看 `INDEX.md` 的 Dependents 与 Dependencies，再考虑关键词搜索。**改公开 API 前必须先看 Dependents 评估影响面。**
+- 发现问题只标记、不阻塞：超过 300 行的文件在 Files 表里标 `⚠`；名为 `utils` / `helpers` / `types` / `common` 的文件标 `⚠ needs split/rename`；不要为了索引去重构。
+- 不要改动与本任务无关的索引，也不要重写别人已经写好的段落。
 
+### Tier A / Tier B
+
+- **Tier A**（`AGENTS.md`、各 `INDEX.md`、文件头）必须与代码改动在同一次完成中同步更新；改动没有反映到索引，就不算做完：
+  - 新增 / 删除 / 移动文件 → 更新父目录 `INDEX.md` 的 Files 表（必要时更新 `AGENTS.md` 导航表）
+  - 新增 / 删除模块 → 创建 / 删除该目录的 `INDEX.md`，并更新 `AGENTS.md` 的目录地图与导航表
+  - 公开 API 签名变化 → 更新 Public API、Interface Contract、Modification Risk
+  - 新增依赖 / 新增调用方 → 更新 Dependencies / Dependents 与 Fan-out / Fan-in
+  - 测试增删或改名 → 更新 Tests 段
+  - 跨切面模式变化 → 更新 `AGENTS.md` 的跨切面模式段
+- **Tier B**（`README.md`、`docs/`、架构文档、ADR）是人读文档：除非任务明确要求，开发过程中不要改动，留到迭代末尾统一同步。
+- 最危险的错误是过期的 Dependents——它会让后续 agent 漏掉受影响的调用方。
+
+### 两个 AGENTS.md 与写路径
+
+- 你只能在写路径内写文件。如果需要更新的 `AGENTS.md` / `INDEX.md` **不在写路径内**：不要越界写入，在最终摘要里逐条列出"需要更新的索引与条目"，交给主代理处理。
 - `AGENTS.md`（项目根目录）：项目自身的 agent 导航文档，由你维护。
-- `.ocean/AGENTS.md`：Project Ocean 自己保存的项目上下文文件，由主代理维护。**不要覆盖或删除它**，只在需要时读取。
+- `.ocean/AGENTS.md`：Project Ocean 自己保存的项目上下文，由主代理维护；只读，**不要覆盖或删除**。
 
 ## 先前的验证问题（重试时必须逐条处理）
 

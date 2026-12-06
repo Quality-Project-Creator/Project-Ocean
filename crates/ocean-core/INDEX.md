@@ -56,9 +56,9 @@ Status: active | Fan-in: 4 | Fan-out: 0（仅外部 crate）
 | `src/context.rs` | 330 | ⚠ 超 300 行，可拆分 |
 | `src/lock.rs` | 753 | ⚠ 超 300 行，含 15 个测试 |
 | `src/projects.rs` | 257 | 项目索引 |
-| `src/prompts.rs` | 618 | ⚠ 超 300 行，含 11 个测试 |
+| `src/prompts.rs` | 667 | ⚠ 超 300 行，含 12 个测试 |
 | `src/registry.rs` | 485 | ⚠ 超 300 行，含 13 个测试 |
-| `prompts/coder.md` | 166 | 编程者提示词（去人工确认 + Superpowers/Ponytail） |
+| `prompts/coder.md` | 163 | 编程者提示词（去人工确认 + Superpowers/Ponytail + 渐进式索引规范） |
 | `prompts/orchestrator.md` | 88 | 规划提示词（输出计划 JSON） |
 | `prompts/verifier.md` | 53 | 校验者提示词（输出 verdict JSON） |
 | `prompts/docs.md` | 61 | 文档产出提示词 |
@@ -82,7 +82,7 @@ Status: active | Fan-in: 4 | Fan-out: 0（仅外部 crate）
 
 ## Tests
 
-- `cargo test -p ocean-core`（60 个）：领域/事件 serde 往返、上下文读写、锁（冲突串行化、无冲突并行、释放唤醒、TTL、规范化、快照）、注册表（预设数量与合法性、合并覆盖、保存往返、非法配置）、提示词（渲染、完成标记、verdict 解析、计划解析、coder 内容契约）、项目索引。
+- `cargo test -p ocean-core`（61 个）：领域/事件 serde 往返、上下文读写、锁（冲突串行化、无冲突并行、释放唤醒、TTL、规范化、快照）、注册表（预设数量与合法性、合并覆盖、保存往返、非法配置）、提示词（渲染、完成标记、verdict 解析、计划解析、coder 工作流与索引契约）、项目索引。
 
 ## Key Decisions
 

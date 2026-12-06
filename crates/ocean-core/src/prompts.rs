@@ -501,6 +501,55 @@ mod tests {
     }
 
     #[test]
+    fn the_coder_prompt_carries_the_progressive_index_contract() {
+        let prompt = coder_prompt(&CoderVars {
+            title: "add parser".to_string(),
+            task: "implement the parser".to_string(),
+            write_paths: vec!["src/parser.rs".to_string()],
+            project_context: String::new(),
+            prior_issues: Vec::new(),
+        })
+        .unwrap();
+
+        // The four-level progressive-disclosure model and the required L0/L1 sections.
+        for element in [
+            "L0 项目根 `AGENTS.md`",
+            "L1 模块目录 `INDEX.md`",
+            "L2 文件头",
+            "L3 行内注释",
+            "目录地图",
+            "快速导航表",
+            "跨切面模式",
+            "Agent 工作流（改代码前必读）",
+            "Dependents",
+            "Modification Risk",
+            "Task Routing",
+            "Interface Contract",
+            "Fan-in",
+        ] {
+            assert!(prompt.contains(element), "the coder prompt lacks `{element}`");
+        }
+
+        // Navigation priority and the honesty rule for Dependents.
+        assert!(prompt.contains("改公开 API 前必须先看 Dependents"));
+        assert!(prompt.contains("绝不臆造"));
+
+        // Tier A is atomic with the change; Tier B is left alone during development.
+        assert!(prompt.contains("Tier A"));
+        assert!(prompt.contains("Tier B"));
+        assert!(prompt.contains("开发过程中不要改动"));
+
+        // Index updates must respect the write-path constraint.
+        assert!(prompt.contains("不要越界写入"));
+
+        // The mock agent answers a verdict when a prompt mentions both `passed`
+        // and `issues`, so the coder prompt must never contain either word.
+        let lowered = prompt.to_lowercase();
+        assert!(!lowered.contains("passed"), "the coder prompt must not mention `passed`");
+        assert!(!lowered.contains("issues"), "the coder prompt must not mention `issues`");
+    }
+
+    #[test]
     fn completion_marker_is_only_honoured_on_the_last_line() {
         assert!(reports_completion(
             "work done\nOCEAN_TASK_COMPLETE: 重写解析器；cargo test -p ocean-core 全部通过"

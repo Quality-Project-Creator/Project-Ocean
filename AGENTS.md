@@ -2,7 +2,7 @@
 
 多智能体协同的项目管理平台：主智能体把项目目标拆成任务，为每个任务新建一个通过 ACP（Agent Client Protocol）接入的子智能体，持续追问直到它主动上报完成，再由独立校验智能体审核，不通过则带着问题回退重试；写路径重叠的子智能体自动串行化。
 
-Status: active | 语言: Rust（edition 2021）| crate 数: 6 | 测试: 149 通过
+Status: active | 语言: Rust（edition 2021）| crate 数: 6 | 测试: 150 通过
 
 ## 架构概览
 
