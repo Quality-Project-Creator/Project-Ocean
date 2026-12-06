@@ -5,6 +5,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use ocean_core::domain::{Project, Role, Task, TaskState};
 use ocean_core::lock::LeaseInfo;
+use ocean_core::verdict::Verdict;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -28,6 +29,15 @@ pub struct OrchestratorConfig {
     /// Expiry of a write lease. Expired leases stay locked until the reaper
     /// runs, which the orchestrator does for as long as a run is active.
     pub lock_ttl: Option<Duration>,
+    /// How many consecutive verifications may report the same gap set before
+    /// the task pauses with `paused(no_progress)`.
+    pub repeated_not_met_limit: u32,
+    /// How many consecutive identical agent replies pause the completion loop
+    /// with `paused(no_progress_after_completion_claim)`.
+    pub repeated_reply_limit: u32,
+    /// How many consecutive turns must report the same blocker before the task
+    /// fails as blocked. A safety or policy refusal blocks at once.
+    pub blocked_turn_limit: u32,
 }
 
 impl Default for OrchestratorConfig {
@@ -40,6 +50,9 @@ impl Default for OrchestratorConfig {
             prompt_timeout: Duration::from_secs(900),
             verify: true,
             lock_ttl: None,
+            repeated_not_met_limit: 5,
+            repeated_reply_limit: 3,
+            blocked_turn_limit: 3,
         }
     }
 }
@@ -106,6 +119,58 @@ pub struct RunSnapshot {
     pub leases: Vec<LeaseInfo>,
 }
 
+/// The disclaimer every parent report carries about its file-change line: the
+/// observation is not a sandbox and "nothing observed" proves nothing.
+pub const FILE_CHANGE_LIMITATIONS: &str = "best-effort observation only; not a filesystem sandbox or security boundary; no_observed_change does not prove that no write occurred";
+
+/// What a finished task hands back to its parent agent.
+///
+/// Every field is an observation: the report states what ran, what the verifier
+/// said and which files were seen changing, and leaves the conclusion to the
+/// parent.
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct TaskReport {
+    /// Terminal state of the task, in snake case.
+    pub run_status: String,
+    /// The role the plan asked for.
+    pub requested_role: Role,
+    /// The role that actually ran the task.
+    pub resolved_role: Role,
+    /// The verifier's verdict, or `None` when nothing was audited.
+    pub model_verdict: Option<Verdict>,
+    /// Paths observed to have been created, modified or deleted.
+    pub file_change: Vec<String>,
+    /// The task agent's own final text.
+    pub final_text: String,
+    /// Why the task failed or was cancelled.
+    pub error_message: Option<String>,
+}
+
+impl TaskReport {
+    /// The report as `key: value` lines, in a fixed order. It only lists what
+    /// was observed; it never compares the verdict with the file observation
+    /// and never states a second status.
+    pub fn format(&self) -> String {
+        let mut out = String::new();
+        let mut line = |key: &str, value: &str| out.push_str(&format!("{key}: {value}\n"));
+        line("run_status", &self.run_status);
+        line("requested_role", &snake(&self.requested_role));
+        line("resolved_role", &snake(&self.resolved_role));
+        line(
+            "model_verdict",
+            &self
+                .model_verdict
+                .map(|verdict| snake(&verdict))
+                .unwrap_or_else(|| "missing".to_string()),
+        );
+        line("file_change", &join_or_none(&self.file_change));
+        line("file_change_limitations", FILE_CHANGE_LIMITATIONS);
+        line("final_text", &self.final_text);
+        line("error_message", self.error_message.as_deref().unwrap_or(""));
+        out
+    }
+}
+
 /// One task's outcome, with the window it actually executed in.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 pub struct TaskSummary {
@@ -121,6 +186,10 @@ pub struct TaskSummary {
     pub finished_at: Option<DateTime<Utc>>,
     /// Why the task failed or was cancelled.
     pub reason: Option<String>,
+    /// The last verdict the independent verifier reported.
+    pub verdict: Option<Verdict>,
+    /// The parent report, once the task reached a terminal state.
+    pub report: Option<TaskReport>,
 }
 
 /// What a finished run produced.
@@ -130,4 +199,70 @@ pub struct RunSummary {
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
     pub cancelled: bool,
+}
+
+/// The snake-case name a unit enum serializes to.
+pub(crate) fn snake<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn join_or_none(values: &[String]) -> String {
+    if values.is_empty() {
+        "none".to_string()
+    } else {
+        values.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report() -> TaskReport {
+        TaskReport {
+            run_status: "failed".to_string(),
+            requested_role: Role::Coder,
+            resolved_role: Role::Coder,
+            model_verdict: Some(Verdict::Partial),
+            file_change: vec!["src/a.rs".to_string(), "src/b.rs".to_string()],
+            final_text: "rewrote the parser".to_string(),
+            error_message: Some("verification failed".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_report_is_key_value_lines_carrying_the_observation_disclaimer() {
+        let formatted = report().format();
+        assert_eq!(
+            formatted,
+            format!(
+                "run_status: failed\n\
+                 requested_role: coder\n\
+                 resolved_role: coder\n\
+                 model_verdict: partial\n\
+                 file_change: src/a.rs, src/b.rs\n\
+                 file_change_limitations: {FILE_CHANGE_LIMITATIONS}\n\
+                 final_text: rewrote the parser\n\
+                 error_message: verification failed\n"
+            )
+        );
+        assert!(formatted.contains(FILE_CHANGE_LIMITATIONS));
+    }
+
+    #[test]
+    fn an_unaudited_task_reports_a_missing_verdict_and_no_file_change() {
+        let formatted = TaskReport {
+            model_verdict: None,
+            file_change: Vec::new(),
+            error_message: None,
+            ..report()
+        }
+        .format();
+        assert!(formatted.contains("model_verdict: missing\n"));
+        assert!(formatted.contains("file_change: none\n"));
+        assert!(formatted.ends_with("error_message: \n"));
+    }
 }

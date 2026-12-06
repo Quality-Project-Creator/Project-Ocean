@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use ocean_acp::{AcpError, ClientOptions, StopReason, spawn};
+use ocean_acp::{spawn, AcpError, ClientOptions, StopReason};
 use ocean_core::domain::AgentConfig;
 
 const COMPLETION_MARKER: &str = "OCEAN_TASK_COMPLETE";
@@ -104,7 +104,11 @@ async fn a_plain_prompt_returns_the_text_and_end_turn() {
     let session = connection.new_session(&cwd).await.expect("session");
     let outcome = session.prompt("say something").await.expect("prompt");
     assert_eq!(outcome.stop_reason, StopReason::EndTurn);
-    assert!(outcome.text.contains("answered prompt 1"), "{}", outcome.text);
+    assert!(
+        outcome.text.contains("answered prompt 1"),
+        "{}",
+        outcome.text
+    );
     assert!(reports_completion(&outcome.text), "{}", outcome.text);
     connection.shutdown().await;
     let _ = std::fs::remove_dir_all(&cwd);
@@ -144,8 +148,14 @@ async fn completion_is_reported_from_the_second_prompt_onwards() {
     let cwd = scratch("complete-after");
     let connection = spawn(&agent(), &cwd, options()).await.expect("spawn");
     let session = connection.new_session(&cwd).await.expect("session");
-    let first = session.prompt("MOCK:complete_after=2").await.expect("prompt");
-    let second = session.prompt("MOCK:complete_after=2").await.expect("prompt");
+    let first = session
+        .prompt("MOCK:complete_after=2")
+        .await
+        .expect("prompt");
+    let second = session
+        .prompt("MOCK:complete_after=2")
+        .await
+        .expect("prompt");
     assert!(!reports_completion(&first.text), "{}", first.text);
     assert!(reports_completion(&second.text), "{}", second.text);
     connection.shutdown().await;
@@ -193,7 +203,13 @@ async fn a_slow_prompt_times_out() {
         .await
         .expect_err("the prompt must time out");
     assert!(
-        matches!(error, AcpError::Timeout { method: "session/prompt", .. }),
+        matches!(
+            error,
+            AcpError::Timeout {
+                method: "session/prompt",
+                ..
+            }
+        ),
         "{error}"
     );
     connection.shutdown().await;

@@ -15,13 +15,12 @@ use agent_client_protocol::v1::schema::{
 };
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::{
-    Agent, ByteStreams, Client, ErrorCode, is_connection_terminated,
-    is_incoming_transport_closed,
+    is_connection_terminated, is_incoming_transport_closed, Agent, ByteStreams, Client, ErrorCode,
 };
 use ocean_core::domain::AgentConfig;
 use ocean_core::events::Event;
 use tokio::process::{Child, Command};
-use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use uuid::Uuid;
 
@@ -378,11 +377,9 @@ impl AgentSession {
                 session_id: Some(session_id.to_string()),
                 timeout: router.options.prompt_timeout,
             }),
-            Ok(Err(error)) => {
-                Err(router
-                    .classify("session/prompt", Some(session_id), error)
-                    .await)
-            }
+            Ok(Err(error)) => Err(router
+                .classify("session/prompt", Some(session_id), error)
+                .await),
             Ok(Ok(response)) => Ok(PromptOutcome {
                 text: self.state.text_since(start),
                 stop_reason: response.stop_reason,
@@ -429,11 +426,12 @@ impl Shared {
     }
 
     fn closed(&self) -> AcpError {
-        ended_error(&self.router.agent_id, &self.status.borrow())
-            .unwrap_or_else(|| AcpError::Closed {
+        ended_error(&self.router.agent_id, &self.status.borrow()).unwrap_or_else(|| {
+            AcpError::Closed {
                 agent_id: self.router.agent_id.clone(),
                 reason: "the connection is no longer running".to_string(),
-            })
+            }
+        })
     }
 }
 

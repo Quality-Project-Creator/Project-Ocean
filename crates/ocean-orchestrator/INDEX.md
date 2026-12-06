@@ -1,78 +1,99 @@
-# ocean-orchestrator
+# Module: ocean-orchestrator
 
-主代理：一次运行（run）的全部编排逻辑——让 orchestrator 角色 agent 拆解目标、按批次调度、每次尝试起新进程新会话、完成确认循环、独立 verifier 审计与重试、文件写租约、事件广播与 `.ocean/` 落盘。依赖 `ocean-core` 与 `ocean-acp`。
+主智能体：把目标拆成任务，按批次与并发上限调度，为每个任务新建子智能体会话并追问到它主动上报完成，再过最终回复门，交给独立校验智能体按 `VERDICT:` 严格文法审核，不通过则带着缺口回退重试；两个无进展熔断、blocked 协议、角色不匹配早退、角色工具天花板与结构化父任务报告都在这里。
 
-## 模块
+Status: active | Fan-in: 2 | Fan-out: 2
 
-| 文件 | 内容 |
+## Dependents (Fan-in: 2)
+
+- `crates/ocean-cli` → `AgentAssignment`、`Orchestrator`、`OrchestratorConfig`、`RunState`、`RunSummary`、`TaskSummary`
+- `crates/ocean-ui` → `AgentAssignment`、`Orchestrator`、`OrchestratorConfig`、`RunSnapshot`、`RunState`、`RunSummary`（测试里另用 `FILE_CHANGE_LIMITATIONS`）
+
+## Modification Risk
+
+- 改 `Orchestrator::new` / `run` / `execute` 签名 → **BREAKING**：CLI 与 UI 都要改。
+- 改 `RunSnapshot` / `RunSummary` / `TaskSummary` / `TaskReport` 字段 → **BREAKING**：UI 看板与 CLI 摘要都依赖；`TaskSummary` 已带 `verdict` 与 `report`。
+- 增删 `OrchestratorConfig` 字段或改默认值 → 行为变更：CLI 只覆盖 `concurrency` / `probe_interval` / `max_probes` / `verify`，其余走 `default()`；UI 全部走 `default()`，所以改默认值会同时改 UI 行为。
+- 改 `repeated_not_met_limit` / `repeated_reply_limit` / `blocked_turn_limit` 语义 → 行为变更：三个熔断/阻塞阈值的测试断言直接依赖。
+- 改批次/并发/依赖语义 → 行为变更：验收测试断言批次串行、并发峰值、重试耗尽。
+- 改事件发射顺序或持久化时机 → 行为变更：UI 每个事件后取快照，CLI 打印依赖事件流。
+- 改追问/最终回复/schema 重试文案 → 必须同步 `ocean_core::prompts` 的常量与措辞契约，否则 mock 智能体会误判回合类型。
+
+## Task Routing
+
+| 任务 | 改这里 |
 | --- | --- |
-| `src/lib.rs` | `Orchestrator`（公开 API）与运行骨架：批次排序去重、逐批 `run_batch`、reaper、`finish_run` |
-| `src/types.rs` | `OrchestratorConfig`、`AgentAssignment`、`RunState`、`RunSnapshot`、`TaskSummary`、`RunSummary` |
-| `src/engine.rs` | `Engine`：共享状态、事件、持久化、取消令牌、规划、调度、单次尝试的提示词/轮次/校验 |
-| `tests/orchestration.rs` | 对着真实 `ocean-mock-agent` 的端到端测试（规划回退、多批次、锁、完成循环、校验重试、取消等） |
+| 改规划提示词解析 / 回退单任务 | `src/engine.rs`（`plan`、`fallback`） |
+| 改批次、并发、依赖调度 | `src/engine.rs`（`run_batch`、`ready`、`fail_blocked`） |
+| 改完成确认循环（探测间隔/上限/追问分层/nudge） | `src/engine.rs`（`drive`、`probe_message`） |
+| 改 blocked 审计与阈值 | `src/engine.rs`（`drive`）+ `src/types.rs`（`blocked_turn_limit`） |
+| 改最终回复门 | `src/engine.rs`（`drive`） |
+| 改校验流程、schema 重试、`ROLE_MISMATCH`、verifier 进程复用 | `src/engine.rs`（`verify`、`read_verdict`、`verifier`） |
+| 改缺口回灌与两个熔断 | `src/engine.rs`（`after_verdict`、`drive`）+ `src/types.rs` |
+| 改校验输入（有界证据索引） | `src/engine.rs`（`verification_prompt`、`session_messages`） |
+| 改八要素 briefing 组装 | `src/engine.rs`（`briefing`） |
+| 改角色工具天花板接线 / 权限日志 | `src/engine.rs`（`client_options`、`log_permissions`） |
+| 改父任务报告与事件 | `src/engine.rs`（`report`、`emit_report`）+ `src/types.rs`（`TaskReport`） |
+| 改写锁申请/释放与 TTL reaper | `src/engine.rs`（`acquire`、`spawn_reaper`） |
+| 改文件变更观测 | `src/engine.rs`（`file_snapshot`、`walk`、`observe`） |
+| 改配置项 / 角色到 agent 的映射 / 快照与摘要类型 | `src/types.rs` |
 
-## 对外入口
+## Public API
 
-```rust
-pub use types::{AgentAssignment, OrchestratorConfig, RunSnapshot, RunState, RunSummary, TaskSummary};
+| Export | File | Description |
+| --- | --- | --- |
+| `Orchestrator::new(project, store, registry, config, assignment)` | `src/lib.rs` | 可 Clone |
+| `subscribe() -> broadcast::Receiver<Event>`、`snapshot() -> RunSnapshot`、`async cancel()` | `src/lib.rs` | 观测与取消 |
+| `async plan(&str) -> Vec<Task>`、`async execute(Vec<Task>) -> RunSummary`、`async run(&str) -> RunSummary` | `src/lib.rs` | 规划与执行 |
+| `OrchestratorConfig { concurrency, probe_interval, max_probes, initialize_timeout, prompt_timeout, verify, lock_ttl, repeated_not_met_limit, repeated_reply_limit, blocked_turn_limit }` | `src/types.rs` | 运行参数；默认 4 / 30s / 20 / 30s / 900s / `true` / `None` / 5 / 3 / 3 |
+| `AgentAssignment { orchestrator, coder, verifier }`（`single`、`for_project`、`id_for`） | `src/types.rs` | 角色 → agent id |
+| `RunState`、`RunSnapshot { project_id, run, tasks, leases }`、`RunSummary { tasks, started_at, finished_at, cancelled }`、`TaskSummary { id, title, role, batch, state, attempts, started_at, finished_at, reason, verdict, report }` | `src/types.rs` | 观测类型 |
+| `TaskReport { run_status, requested_role, resolved_role, model_verdict, file_change, final_text, error_message }`（`format()`）、`FILE_CHANGE_LIMITATIONS` | `src/types.rs` | 结构化父任务报告（`key: value` 行）与文件变更免责说明 |
 
-impl Orchestrator {                       // Clone；每个克隆驱动同一次运行
-    pub fn new(project: Project, store: ProjectStore, registry: AgentRegistry,
-               config: OrchestratorConfig, assignment: AgentAssignment) -> Self;
-    pub fn subscribe(&self) -> broadcast::Receiver<Event>;
-    pub fn snapshot(&self) -> RunSnapshot;
-    pub async fn plan(&self, goal: &str) -> Vec<Task>;          // 从不失败：解析不了就回退单任务
-    pub async fn execute(&self, tasks: Vec<Task>) -> RunSummary;
-    pub async fn run(&self, goal: &str) -> RunSummary;          // plan + execute
-    pub async fn cancel(&self);                                 // 等运行离开 Planning/Running
-}
+## Files
 
-pub struct OrchestratorConfig {
-    pub concurrency: usize,             // 默认 4（实际下限 1）
-    pub probe_interval: Duration,       // 默认 30s
-    pub max_probes: u32,                // 默认 20
-    pub initialize_timeout: Duration,   // 默认 30s
-    pub prompt_timeout: Duration,       // 默认 900s
-    pub verify: bool,                   // 默认 true
-    pub lock_ttl: Option<Duration>,     // 默认 None
-}
+| File | Lines | 说明 |
+| --- | --- | --- |
+| `src/lib.rs` | 153 | 对外 API、文档与不变量说明（含 1 个 doctest） |
+| `src/engine.rs` | 1538 | ⚠ 远超 300 行，建议按职责拆分（规划 / 调度 / 执行 / 校验 / 证据 / 观测 / 事件） |
+| `src/types.rs` | 268 | 配置、分配、快照、摘要与父任务报告类型，含 2 个测试 |
+| `tests/orchestration.rs` | 1330 | ⚠ 远超 300 行，集成测试（32 个），驱动 mock 智能体与权限示例 agent |
+| `examples/permission_agent.rs` | 88 | 每回合请求一次写权限的脚本化 ACP agent（只用 `std`，仅被集成测试使用） |
 
-pub struct AgentAssignment { pub orchestrator: String, pub coder: String, pub verifier: String }
-impl AgentAssignment {
-    pub fn single(agent_id: impl Into<String>) -> Self;
-    pub fn for_project(project: &Project) -> Option<Self>;   // 项目的第一个 agent；没有则 None
-    pub fn id_for(&self, role: Role) -> &str;                 // Docs 也走 coder
-}
+## Dependencies (Fan-out: 2)
 
-pub enum RunState { Idle, Planning, Running, Cancelled, Finished }      // serde snake_case，Idle 为默认
-pub struct RunSnapshot { pub project_id: Uuid, pub run: RunState,
-                         pub tasks: Vec<Task>, pub leases: Vec<LeaseInfo> }
-pub struct TaskSummary { pub id: Uuid, pub title: String, pub role: Role, pub batch: u32,
-                         pub state: TaskState, pub attempts: u32,
-                         pub started_at: Option<DateTime<Utc>>, pub finished_at: Option<DateTime<Utc>>,
-                         pub reason: Option<String> }
-pub struct RunSummary { pub tasks: Vec<TaskSummary>, pub started_at: DateTime<Utc>,
-                        pub finished_at: DateTime<Utc>, pub cancelled: bool }
-```
+- `crates/ocean-core` → `brief`、`briefing`、`context::ProjectStore`、`domain::*`、`events::Event`、`fingerprint`、`lock::{FileLockManager, WriteLease, LeaseInfo}`、`prompts::*`、`registry::AgentRegistry`、`verdict`
+- `crates/ocean-acp` → `spawn`、`AgentConnection`、`AgentSession`、`ClientOptions`、`PermissionDecision`、`PermissionPolicy`、`PermissionRecord`
+- 外部：tokio（workspace `sync` / `time` / `macros` / `rt` + `rt-multi-thread`、`process`）、anyhow、thiserror、uuid、chrono、serde、serde_json
 
-## 验证
+## Interface Contract
 
-```bash
-cargo test -p ocean-orchestrator
-```
+- 批次按 `batch` 升序严格串行；批内并发不超过 `concurrency`（下限 1）；任务仅当所有 `depends_on` 为 `Completed` 才启动，依赖终态非 `Completed` 则该任务 `Failed`。
+- 每个执行尝试都新建智能体进程与 ACP 会话（Project Ocean 自带身份的子智能体）；连接按角色装配 `PermissionPolicy::Ceiling(role)`，校验会话拿不到写类权限；首条提示注入角色提示词 + 八要素 briefing + 项目上下文（`.ocean/AGENTS.md` 与写路径父目录的 `INDEX.md`）。
+- 追问分层：kickoff 带全量契约，后续追问只有 `CONTINUATION_HINT`，重复回复追加 `REPEATED_REPLY_NUDGE`，未达阈值的阻塞追加 `BLOCKED_NUDGE`；追问消息永不含 verdict schema 与 final-reply marker。
+- 完成确认循环：先做 blocked 审计（安全/策略拒绝立即 `Failed`；同一阻塞指纹连续 `blocked_turn_limit` 轮才 `Failed`），再看 `reports_completion`；回复指纹连续 `repeated_reply_limit` 次相同 → `paused(no_progress_after_completion_claim)`；探测耗尽 → `Failed`。
+- 最终回复门：接受完成提案后发 `FINAL_REPLY_INSTRUCTION`（不得再调工具、不得自称已验证），空回复只重试一次；仍为空时 `final_text` 回落到完成那条消息，随后才进入校验。
+- 校验：整个 run 共享一个 verifier 进程（进程失效才重启），每次校验开新会话；先看 `ROLE_MISMATCH`（立即 `Failed`，不重试同一角色、不重跑 coder）；verdict 解析失败用 `SCHEMA_RETRY_INSTRUCTION` 只重试一次，两次都失败 → `Failed`（**不重跑 coder**）。
+- 缺口回灌：`FAIL` / `PARTIAL` 的 gaps 渲染进下一次 coder 尝试（`prior_issues` 与 briefing 的"已排除路径"），任务保持同一任务重试；缺口指纹连续 `repeated_not_met_limit` 次相同 → `paused(no_progress)`；`attempt >= max_attempts` → `Failed`。`role = verifier` 的任务只有一轮提示，verdict 就是它的结论。
+- 校验输入是有界证据索引：`objective_digest` / `claim` / `changed_files` / `commands`（当前恒空，并在 `coverage.omitted_content` 声明客户端只转发消息块）/ `baseline_ref`（当前为 `None`）/ 当前尝试最近 5 条回复 / `coverage`；brief 上限 14,000 字符、整份提示上限 16,000 字符，超限任务失败。
+- 父任务报告：任务进入终态时发 `Event::TaskReport` 并追加 `kind: "task_report"`；报告只陈述观测，不比较 verdict 与文件变更，不给第二个状态；文件变更行必须带 `FILE_CHANGE_LIMITATIONS`。
+- 写租约覆盖整个尝试（含校验），`LockAcquired` / `LockReleased` 必成对；`started_at` 在拿到租约后记录、`finished_at` 在释放租约前记录。
+- 每次状态变更发 `TaskStateChanged` 并保存 `tasks.json`；`prompt` / `reply` / `final_reply` / `verification` / `permission` / `task_report` / `error` / `cancelled` 追加到 `sessions/<task-id>.jsonl`；失败发 `Event::Error`。
+- `plan` / `execute` 开头重置取消标志；`cancel()` 会等待收尾（释放租约、标记 `Cancelled`、关闭子进程）后才返回。
+- 单个任务失败不得中止同批次其它任务；attempt 内 panic 会把同批在飞任务标为 `Failed`（无法归因到单任务）。
 
-`tests/orchestration.rs` 用 `OCEAN_MOCK_DIRECTIVES` 与提示内 `MOCK:` 指令驱动真实 mock agent，断言：规划失败回退、batch 不重叠、路径冲突串行 / 不冲突并行、完成循环发了几次探测、探测上限失败、校验失败重试并把 issues 带进第二次提示、verifier 任务只有一轮、TTL 租约被回收、状态序列与输出流、取消后无残留租约、agent 起不来只失败自己的任务、依赖失败的任务带原因失败。
+## Tests
 
-## 坑与约束
+- `cargo test -p ocean-orchestrator`（37 个：4 单元 + 32 集成 + 1 doctest）。单元覆盖连击计数与追问文案；集成覆盖规划回退、多批次不重叠、路径冲突串行 / 无冲突并行、并发上限、完成确认轮询、探测耗尽、最终回复门（含空回复重试一次）、verdict 通过 / FAIL 回灌 / PARTIAL 标签、schema 重试一次成功、两次 schema 错误不重跑 coder、缺口指纹熔断、重复回复熔断、blocked 阈值与安全例外、`ROLE_MISMATCH`、brief coverage 与超限失败、verifier 工具天花板拒绝写权限、父任务报告内容与免责、依赖失败、租约 TTL、取消、agent 启动失败。
+- 依赖 mock 二进制 `target/<profile>/ocean-mock-agent` 与 `target/<profile>/examples/permission_agent`；缺失时测试会先 `cargo build` 它们。
 
-- **批次严格串行**：`batch` 排序去重后逐个放行，前一批结束才进下一批；批内 `ready()` 要求依赖全部 `Completed`，`fail_blocked()` 会把被失败依赖挡住的任务直接置 `Failed`（`ready` 是按任务数二次复杂度，有 `ponytail:` 注释）。
-- **一次尝试 = 一个新进程 + 一个新会话**：coder/docs/verifier 任务每次尝试都重新 `spawn` + `new_session`（cwd = 项目根目录）；**verifier 进程是例外**，整次运行只起一个（`AsyncMutex<Option<AgentConnection>>`，失败时重建），每次校验开新会话。
-- **完成确认循环的边界**：`while !reports_completion(&text)`，每次先等 `probe_interval` 再发状态确认（`probe_message()` 刻意不含 `passed`/`issues`），`probes >= max_probes` 即 `Failed`。取消会打断等待。
-- **校验与重试**：`verify = false` 时上报完成即 `Completed`；否则 `Verifying` → 通过 `Completed`；不通过且 `attempt < task.max_attempts` 回到 `Queued`（`Outcome::Retry`），下次提示带"先前的验证问题"；预算用尽 `Failed`。`Role::Verifier` 的任务只有一轮提示，verdict 决定成败。
-- **租约在尝试之前拿、在尝试之后放**：`mark_finished` 先于 `drop(lease)`，所以后一个任务一定在前一个结束之后才启动；`LockAcquired` / `LockReleased` 事件成对发出（没拿到租约就不发）。
-- **事件总线是 `tokio::sync::broadcast`，缓冲 1024**（`EVENT_BUFFER`）；订阅者落后会收到 `Lagged`。取消中的轮次最多等 2s（`CANCEL_GRACE`）就让 future 被 drop。
-- **agent 查找顺序**：先项目自己的 `agents`，再注册表；都找不到报"configured neither in the project nor in the registry"。权限策略硬编码 `PermissionPolicy::AutoApprove`。
-- **项目上下文** = `.ocean/AGENTS.md` + 每个写入路径**父目录**的 `INDEX.md`（只取父目录，源码有 `ponytail:` 注释）；提示词里的写路径是相对项目根目录的。
-- 规划失败时回退生成的那个 coder 任务 `write_paths` 为空，因此不加任何锁（`ponytail:` 注释）。
-- `lock_ttl` 的 reaper 周期是 `ttl / 2`，只回收租约并发 `Event::Error`，**不会中止**仍持有租约的尝试（`ponytail:` 注释）；reaper 在运行结束后 abort。
-- 落盘：每次状态变化都重写 `tasks.json`；`sessions/<task_id>.jsonl` 记录 `prompt` / `reply` / `verification` / `error` / `cancelled` 五类条目。
+- 门禁与 CI：本地与 CI 均通过 `./scripts/verify.sh` 执行（fmt → clippy → build → test → 可选 `--ui`），工作流见 `.github/workflows/ci.yml` 的 `headless` 与 `ocean-ui` 两个 job。
+
+## Key Decisions
+
+- 独立成 crate 而非放进 `ocean-core`，以避免 `ocean-core` ↔ `ocean-acp` 循环依赖。
+- verifier 进程按 run 复用（会话每次新建），既保留独立校验身份，又避免为每次校验重启进程。
+- 规划失败回退为单任务且不声明写路径，因此不申请租约。
+- schema 错误只重试校验者：重跑 coder 修不了校验者的格式问题。
+- 三个阈值都按"连击"计数（指纹一变就归零），而不是累计次数，避免偶发重复误熔断。
+- 父任务报告只陈述观测，结论留给父代理；文件变更观测是尽力而为（大小 + mtime + 8 MiB 以内的内容哈希），不是沙箱。

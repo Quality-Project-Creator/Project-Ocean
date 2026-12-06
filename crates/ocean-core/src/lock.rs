@@ -154,7 +154,9 @@ impl FileLockManager {
         tokio::time::timeout(timeout, self.wait_for(task_id, paths, None))
             .await
             .map_err(|_| {
-                anyhow::anyhow!("timed out after {timeout:?} waiting for write locks on {requested}")
+                anyhow::anyhow!(
+                    "timed out after {timeout:?} waiting for write locks on {requested}"
+                )
             })?
     }
 
@@ -348,8 +350,7 @@ fn normalise(path: &Path) -> PathBuf {
 }
 
 fn overlaps(left: &[PathBuf], right: &[PathBuf]) -> bool {
-    left.iter()
-        .any(|a| right.iter().any(|b| conflicts(a, b)))
+    left.iter().any(|a| right.iter().any(|b| conflicts(a, b)))
 }
 
 /// Equal paths, or one is a parent directory of the other, compared
@@ -421,7 +422,10 @@ mod tests {
             tokio::time::sleep(SETTLE).await;
         }
 
-        assert!(rx.try_recv().is_err(), "nothing may run while the path is held");
+        assert!(
+            rx.try_recv().is_err(),
+            "nothing may run while the path is held"
+        );
         held.release();
 
         assert_eq!(rx.recv().await, Some(second));
@@ -462,7 +466,10 @@ mod tests {
             })
         };
         tokio::time::sleep(SETTLE).await;
-        assert!(!waiter.is_finished(), "the waiter must block while the path is held");
+        assert!(
+            !waiter.is_finished(),
+            "the waiter must block while the path is held"
+        );
 
         held.release();
         let lease = tokio::time::timeout(Duration::from_millis(500), waiter)
@@ -479,7 +486,9 @@ mod tests {
             .try_acquire(Uuid::new_v4(), &[PathBuf::from("src/foo")])
             .unwrap();
 
-        assert!(manager.try_acquire(Uuid::new_v4(), &[PathBuf::from("src")]).is_none());
+        assert!(manager
+            .try_acquire(Uuid::new_v4(), &[PathBuf::from("src")])
+            .is_none());
         assert!(manager
             .try_acquire(Uuid::new_v4(), &[PathBuf::from("src/foo/bar.rs")])
             .is_none());
@@ -594,7 +603,10 @@ mod tests {
             .unwrap()
             .unwrap();
         tokio::time::sleep(SETTLE).await;
-        assert!(!second.is_finished(), "y is held, so the second request waits");
+        assert!(
+            !second.is_finished(),
+            "y is held, so the second request waits"
+        );
         assert_eq!(manager.snapshot().len(), 1, "no partial grant");
 
         drop(held);
@@ -663,7 +675,11 @@ mod tests {
         let manager = FileLockManager::new();
         let task = Uuid::new_v4();
         let lease = manager
-            .acquire_with_ttl(task, &[PathBuf::from("src/a.rs")], Duration::from_millis(40))
+            .acquire_with_ttl(
+                task,
+                &[PathBuf::from("src/a.rs")],
+                Duration::from_millis(40),
+            )
             .await
             .unwrap();
 
@@ -680,7 +696,11 @@ mod tests {
             .expect("the path is free once the expired lease is reaped");
         drop(lease);
         let held = manager.snapshot();
-        assert_eq!(held.len(), 1, "dropping a reaped lease must not take the new one");
+        assert_eq!(
+            held.len(),
+            1,
+            "dropping a reaped lease must not take the new one"
+        );
         assert_eq!(held[0].task_id, next.task_id());
     }
 
@@ -747,7 +767,9 @@ mod tests {
             .acquire(Uuid::new_v4(), &[PathBuf::from(".")])
             .await
             .is_err());
-        assert!(manager.try_acquire(Uuid::new_v4(), &[PathBuf::from("")]).is_none());
+        assert!(manager
+            .try_acquire(Uuid::new_v4(), &[PathBuf::from("")])
+            .is_none());
         assert!(manager.snapshot().is_empty());
     }
 }

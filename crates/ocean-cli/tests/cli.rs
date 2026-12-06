@@ -99,7 +99,11 @@ fn mock_agent() -> PathBuf {
                 status.is_ok_and(|status| status.success()),
                 "cannot build ocean-mock-agent"
             );
-            assert!(binary.exists(), "{} is missing after the build", binary.display());
+            assert!(
+                binary.exists(),
+                "{} is missing after the build",
+                binary.display()
+            );
             binary
         })
         .clone()
@@ -135,6 +139,43 @@ fn create_project(sandbox: &Sandbox, name: &str) -> PathBuf {
         .expect("the project index");
     let index: Value = serde_json::from_str(&index).expect("the index is JSON");
     PathBuf::from(index["roots"][0].as_str().expect("a remembered root"))
+}
+
+/// A persisted task whose verification carries `verdict` and `gaps`.
+fn task_json(id: &str, title: &str, state: &str, verdict: &str, gaps: &[&str]) -> Value {
+    json!({
+        "id": id,
+        "title": title,
+        "prompt": "do it",
+        "role": "coder",
+        "batch": 1,
+        "depends_on": [],
+        "write_paths": [],
+        "state": state,
+        "attempts": 2,
+        "max_attempts": 3,
+        "session_id": null,
+        "result": null,
+        "verification": {
+            "passed": verdict == "pass",
+            "issues": gaps,
+            "raw": "VERDICT",
+            "verdict": verdict,
+            "gaps": gaps,
+        },
+        "created_at": "2026-01-01T00:00:00Z",
+        "updated_at": "2026-01-01T00:00:00Z",
+    })
+}
+
+/// Replace a project's persisted task snapshot.
+fn write_tasks(root: &Path, tasks: &[Value]) {
+    let path = root.join(".ocean").join("tasks.json");
+    fs::write(
+        &path,
+        serde_json::to_string(tasks).expect("serialise tasks"),
+    )
+    .expect("write tasks.json");
 }
 
 #[test]
@@ -176,7 +217,9 @@ fn project_list_reports_a_broken_root_instead_of_failing() {
 
     let entries = parse(&sandbox.ocean(&["project", "list", "--json"]));
     assert_eq!(entries[0]["broken"], true);
-    assert!(entries[0]["error"].as_str().is_some_and(|err| err.contains("project.json")));
+    assert!(entries[0]["error"]
+        .as_str()
+        .is_some_and(|err| err.contains("project.json")));
 }
 
 #[test]
@@ -184,7 +227,11 @@ fn project_create_rejects_an_unknown_agent() {
     let sandbox = Sandbox::new("unknown-agent");
     let created = sandbox.ocean(&["project", "create", "Demo", "--agent", "nope"]);
     assert!(!created.status.success());
-    assert!(stderr(&created).contains("unknown agent"), "{}", stderr(&created));
+    assert!(
+        stderr(&created).contains("unknown agent"),
+        "{}",
+        stderr(&created)
+    );
 }
 
 #[test]
@@ -195,7 +242,10 @@ fn agents_list_shows_at_least_ten_builtins() {
 
     let agents = parse(&listed);
     let agents = agents.as_array().expect("an array of agents");
-    let builtins = agents.iter().filter(|agent| agent["builtin"] == true).count();
+    let builtins = agents
+        .iter()
+        .filter(|agent| agent["builtin"] == true)
+        .count();
     assert!(builtins >= 10, "only {builtins} built-in agents");
     for agent in agents {
         assert!(agent["id"].is_string());
@@ -213,15 +263,31 @@ fn agents_list_shows_at_least_ten_builtins() {
 fn agents_add_persists_as_a_user_entry() {
     let sandbox = Sandbox::new("agents-add");
     let added = sandbox.ocean(&[
-        "agents", "add", "--id", "my-agent", "--name", "My Agent", "--command", "my-agent",
-        "--arg", "acp", "--env", "MODE=fast", "--description", "test agent",
+        "agents",
+        "add",
+        "--id",
+        "my-agent",
+        "--name",
+        "My Agent",
+        "--command",
+        "my-agent",
+        "--arg",
+        "acp",
+        "--env",
+        "MODE=fast",
+        "--description",
+        "test agent",
     ]);
     assert!(added.status.success(), "{}", stderr(&added));
     let text = stdout(&added);
     assert!(text.contains("my-agent"), "{text}");
     assert!(text.contains("user"), "{text}");
     assert!(
-        sandbox.config.join("project-ocean").join("agents.toml").is_file(),
+        sandbox
+            .config
+            .join("project-ocean")
+            .join("agents.toml")
+            .is_file(),
         "the user registry was not written"
     );
 
@@ -244,12 +310,23 @@ fn agents_add_persists_as_a_user_entry() {
 fn agents_add_rejects_an_invalid_id() {
     let sandbox = Sandbox::new("agents-invalid");
     let added = sandbox.ocean(&[
-        "agents", "add", "--id", "Bad Id", "--name", "Bad", "--command", "bad",
+        "agents",
+        "add",
+        "--id",
+        "Bad Id",
+        "--name",
+        "Bad",
+        "--command",
+        "bad",
     ]);
     assert!(!added.status.success());
     assert!(stderr(&added).contains("id"), "{}", stderr(&added));
     assert!(
-        !sandbox.config.join("project-ocean").join("agents.toml").exists(),
+        !sandbox
+            .config
+            .join("project-ocean")
+            .join("agents.toml")
+            .exists(),
         "an invalid entry must not be written"
     );
 }
@@ -265,7 +342,8 @@ fn status_prints_the_snapshot_of_a_fresh_project() {
     assert!(text.contains("Fresh"), "{text}");
     assert!(text.contains("no tasks yet"), "{text}");
 
-    let value = parse(&sandbox.ocean(&["status", "--project", &root.display().to_string(), "--json"]));
+    let value =
+        parse(&sandbox.ocean(&["status", "--project", &root.display().to_string(), "--json"]));
     assert_eq!(value["project"]["name"], "Fresh");
     assert_eq!(value["tasks"], json!([]));
 }
@@ -276,7 +354,13 @@ fn run_with_the_mock_agent_and_no_verification_completes() {
     create_project(&sandbox, "Trivial");
 
     let run = sandbox.ocean(&[
-        "run", "--project", "Trivial", "--goal", "say hello", "--mock", "--no-verify",
+        "run",
+        "--project",
+        "Trivial",
+        "--goal",
+        "say hello",
+        "--mock",
+        "--no-verify",
     ]);
     assert!(run.status.success(), "{}", stderr(&run));
     let text = stdout(&run);
@@ -292,9 +376,8 @@ fn run_with_a_scripted_plan_writes_tasks_json() {
     let goal = r#"MOCK:echo=[{"title":"do a","prompt":"do a","role":"coder","batch":1,"depends_on":[],"write_paths":["src/a.rs"]}]"#;
 
     // No OCEAN_MOCK_AGENT: the binary has to find the mock agent itself.
-    let run = sandbox.ocean_without_mock_env(&[
-        "run", "--project", "Planned", "--goal", goal, "--mock",
-    ]);
+    let run =
+        sandbox.ocean_without_mock_env(&["run", "--project", "Planned", "--goal", goal, "--mock"]);
     assert!(run.status.success(), "{}", stderr(&run));
     let text = stdout(&run);
     assert!(text.contains("run summary"), "{text}");
@@ -315,12 +398,21 @@ fn run_json_output_is_one_json_object_per_line() {
     create_project(&sandbox, "Json");
 
     let run = sandbox.ocean(&[
-        "run", "--project", "Json", "--goal", "say hello", "--mock", "--no-verify", "--json",
+        "run",
+        "--project",
+        "Json",
+        "--goal",
+        "say hello",
+        "--mock",
+        "--no-verify",
+        "--json",
     ]);
     assert!(run.status.success(), "{}", stderr(&run));
 
     let lines = json_lines(&run);
-    assert!(lines.iter().any(|line| line["type"] == "task_state_changed"));
+    assert!(lines
+        .iter()
+        .any(|line| line["type"] == "task_state_changed"));
     let summary = lines
         .iter()
         .find(|line| line["type"] == "summary")
@@ -334,16 +426,27 @@ fn run_exits_non_zero_when_a_task_fails() {
     let sandbox = Sandbox::new("run-fail");
     create_project(&sandbox, "Broken");
 
-    let run = sandbox.command(&[
-        "run", "--project", "Broken", "--goal", "say hello", "--mock", "--no-verify",
-    ])
-    .env("OCEAN_MOCK_AGENT", "/nonexistent/ocean-mock-agent")
-    .output()
-    .expect("run ocean");
+    let run = sandbox
+        .command(&[
+            "run",
+            "--project",
+            "Broken",
+            "--goal",
+            "say hello",
+            "--mock",
+            "--no-verify",
+        ])
+        .env("OCEAN_MOCK_AGENT", "/nonexistent/ocean-mock-agent")
+        .output()
+        .expect("run ocean");
 
     assert!(!run.status.success());
     assert!(stdout(&run).contains("failed"), "{}", stdout(&run));
-    assert!(stderr(&run).contains("did not complete"), "{}", stderr(&run));
+    assert!(
+        stderr(&run).contains("did not complete"),
+        "{}",
+        stderr(&run)
+    );
 }
 
 #[test]
@@ -353,13 +456,162 @@ fn an_unknown_project_or_a_missing_goal_fails_helpfully() {
 
     let unknown = sandbox.ocean(&["run", "--project", "nope", "--goal", "say hello"]);
     assert!(!unknown.status.success());
-    assert!(stderr(&unknown).contains("unknown project"), "{}", stderr(&unknown));
+    assert!(
+        stderr(&unknown).contains("unknown project"),
+        "{}",
+        stderr(&unknown)
+    );
 
     let missing_goal = sandbox.ocean(&["run", "--project", "Known"]);
     assert!(!missing_goal.status.success());
-    assert!(stderr(&missing_goal).contains("--goal"), "{}", stderr(&missing_goal));
+    assert!(
+        stderr(&missing_goal).contains("--goal"),
+        "{}",
+        stderr(&missing_goal)
+    );
 
     let no_agent = sandbox.ocean(&["run", "--project", "Known", "--goal", "say hello"]);
     assert!(!no_agent.status.success());
-    assert!(stderr(&no_agent).contains("--mock"), "{}", stderr(&no_agent));
+    assert!(
+        stderr(&no_agent).contains("--mock"),
+        "{}",
+        stderr(&no_agent)
+    );
+}
+
+#[test]
+fn status_labels_every_verdict_of_a_persisted_task() {
+    let sandbox = Sandbox::new("status-verdict");
+    let root = create_project(&sandbox, "Verdicts");
+    let mut unreadable = task_json(
+        "3f2a1b9c-0000-4000-8000-000000000002",
+        "unreadable verdict",
+        "failed",
+        "schema_error",
+        &[],
+    );
+    // What `VerificationResult::new` writes for a reply without a verdict.
+    unreadable["verification"]["issues"] = json!([
+        "verifier verdict could not be parsed: the reply must carry exactly one `VERDICT: PASS|FAIL|PARTIAL` statement"
+    ]);
+    write_tasks(
+        &root,
+        &[
+            task_json(
+                "3f2a1b9c-0000-4000-8000-000000000001",
+                "partial work",
+                "failed",
+                "partial",
+                &["evidence is missing"],
+            ),
+            unreadable,
+        ],
+    );
+
+    let status = sandbox.ocean(&["status", "--project", "Verdicts"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let text = stdout(&status);
+    assert!(text.contains("verdict: PARTIAL"), "{text}");
+    assert!(text.contains("reason: evidence is missing"), "{text}");
+    assert!(text.contains("verdict: schema error"), "{text}");
+    assert!(text.contains("could not be parsed"), "{text}");
+
+    let value = parse(&sandbox.ocean(&["status", "--project", "Verdicts", "--json"]));
+    let tasks = value["tasks"].as_array().expect("an array of tasks");
+    assert_eq!(tasks[0]["verification"]["verdict"], "partial");
+    assert_eq!(tasks[0]["reason"], "evidence is missing");
+    assert_eq!(tasks[1]["verification"]["verdict"], "schema_error");
+    assert!(tasks[1]["reason"]
+        .as_str()
+        .is_some_and(|reason| reason.contains("could not be parsed")));
+}
+
+#[test]
+fn status_prints_the_persisted_parent_report_and_its_terminal_reason() {
+    let sandbox = Sandbox::new("status-report");
+    let root = create_project(&sandbox, "Reported");
+    let id = "3f2a1b9c-0000-4000-8000-000000000003";
+    write_tasks(
+        &root,
+        &[task_json(id, "blocked work", "failed", "schema_error", &[])],
+    );
+    let report = "run_status: failed\n\
+                  requested_role: coder\n\
+                  resolved_role: coder\n\
+                  model_verdict: missing\n\
+                  file_change: none\n\
+                  file_change_limitations: best-effort observation only; not a filesystem sandbox or security boundary; no_observed_change does not prove that no write occurred\n\
+                  final_text: \n\
+                  error_message: blocked: no credentials for the registry\n";
+    fs::create_dir_all(root.join(".ocean").join("sessions"))
+        .expect("create the sessions directory");
+    fs::write(
+        root.join(".ocean")
+            .join("sessions")
+            .join(format!("{id}.jsonl")),
+        format!("{}\n", json!({"kind": "task_report", "report": report})),
+    )
+    .expect("write the session log");
+
+    let status = sandbox.ocean(&["status", "--project", "Reported"]);
+    assert!(status.status.success(), "{}", stderr(&status));
+    let text = stdout(&status);
+    assert!(
+        text.contains("reason: blocked: no credentials for the registry"),
+        "{text}"
+    );
+    assert!(text.contains("report:"), "{text}");
+    assert!(
+        text.contains("file_change_limitations: best-effort observation only"),
+        "{text}"
+    );
+}
+
+#[test]
+fn run_prints_the_parent_report_of_a_finished_task() {
+    let sandbox = Sandbox::new("run-report");
+    create_project(&sandbox, "Reported");
+
+    let run = sandbox.ocean(&[
+        "run",
+        "--project",
+        "Reported",
+        "--goal",
+        "say hello",
+        "--mock",
+        "--no-verify",
+    ]);
+    assert!(run.status.success(), "{}", stderr(&run));
+    let text = stdout(&run);
+    assert!(text.contains("parent report:"), "{text}");
+    assert!(text.contains("run_status: completed"), "{text}");
+    assert!(
+        text.contains("file_change_limitations: best-effort observation only"),
+        "{text}"
+    );
+
+    let json_run = sandbox.ocean(&[
+        "run",
+        "--project",
+        "Reported",
+        "--goal",
+        "say hello",
+        "--mock",
+        "--no-verify",
+        "--json",
+    ]);
+    assert!(json_run.status.success(), "{}", stderr(&json_run));
+    let lines = json_lines(&json_run);
+    let report = lines
+        .iter()
+        .find(|line| line["type"] == "task_report")
+        .expect("a task_report line");
+    assert!(report["report"]
+        .as_str()
+        .is_some_and(|report| report.contains("file_change_limitations")));
+    let summary = lines
+        .iter()
+        .find(|line| line["type"] == "summary")
+        .expect("a summary line");
+    assert_eq!(summary["tasks"][0]["report"]["run_status"], "completed");
 }

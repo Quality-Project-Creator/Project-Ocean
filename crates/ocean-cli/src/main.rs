@@ -16,7 +16,10 @@ use ocean_core::domain::{AgentConfig, Project, Task, TaskState};
 use ocean_core::events::Event;
 use ocean_core::projects::{create_project, ProjectIndex};
 use ocean_core::registry::{default_user_config_path, AgentRegistry};
-use ocean_orchestrator::{AgentAssignment, Orchestrator, OrchestratorConfig, RunState, RunSummary};
+use ocean_core::verdict::Verdict;
+use ocean_orchestrator::{
+    AgentAssignment, Orchestrator, OrchestratorConfig, RunState, RunSummary, TaskSummary,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
@@ -242,7 +245,11 @@ fn project_create(name: &str, root: Option<PathBuf>, agent_ids: &[String]) -> Re
     if project.agents.is_empty() {
         outln!("  agents: none (attach one with `ocean project create --agent <ID>`, or pass `--agent`/`--mock` to `ocean run`)");
     } else {
-        let ids: Vec<&str> = project.agents.iter().map(|agent| agent.id.as_str()).collect();
+        let ids: Vec<&str> = project
+            .agents
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect();
         outln!("  agents: {}", ids.join(", "));
     }
     Ok(ExitCode::SUCCESS)
@@ -377,13 +384,19 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
     let tasks = store
         .load_tasks()
         .with_context(|| format!("cannot read {}", store.tasks_path().display()))?;
+    let details: Vec<Detail> = tasks
+        .iter()
+        .map(|task| Detail::of_persisted(&store, task))
+        .collect();
 
     if args.json {
         let tasks: Vec<Value> = tasks
             .iter()
-            .map(|task| {
+            .zip(&details)
+            .map(|(task, detail)| {
                 let mut value = serde_json::to_value(task)?;
-                value["reason"] = json!(reason_of(task));
+                value["reason"] = json!(detail.reason);
+                value["report"] = json!(detail.report);
                 Ok(value)
             })
             .collect::<Result<_>>()?;
@@ -403,7 +416,7 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
     if tasks.is_empty() {
         outln!("no tasks yet: run `ocean run --project <ROOT_OR_NAME> --goal <TEXT>`");
     }
-    for task in &tasks {
+    for (task, detail) in tasks.iter().zip(&details) {
         row(
             &task.id.to_string(),
             &snake(&task.role),
@@ -411,19 +424,96 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
             task.attempts,
             &snake(&task.state),
             &task.title,
-            reason_of(task).as_deref(),
+            detail,
         );
     }
     Ok(ExitCode::SUCCESS)
 }
 
-/// The persisted task carries no failure reason, so `status` reports the issues
-/// the last verification raised; anything else has no reason to show.
+/// What a task row shows besides its snapshot fields: the verifier's verdict,
+/// why the task ended and the parent report it handed back.
+struct Detail {
+    verdict: Option<&'static str>,
+    reason: Option<String>,
+    report: Option<String>,
+}
+
+impl Detail {
+    /// A finished run knows all three first-hand.
+    fn of_summary(task: &TaskSummary) -> Self {
+        Self {
+            verdict: task.verdict.map(verdict_label),
+            reason: task.reason.clone(),
+            report: task.report.as_ref().map(|report| report.format()),
+        }
+    }
+
+    /// A persisted task keeps only its verification in `tasks.json`; the
+    /// terminal reason and the report survive in the session log the
+    /// orchestrator appended to, so no live orchestrator is needed.
+    fn of_persisted(store: &ProjectStore, task: &Task) -> Self {
+        let report = persisted_report(store, task);
+        Self {
+            verdict: task
+                .verification
+                .as_ref()
+                .map(|verdict| verdict_label(verdict.verdict)),
+            reason: report
+                .as_deref()
+                .and_then(report_reason)
+                .map(str::to_string)
+                .or_else(|| reason_of(task)),
+            report,
+        }
+    }
+}
+
+/// Why a persisted task did not pass, derived from its verification: `gaps`
+/// and `issues` are not empty for a PASS either, so branch on the verdict.
 fn reason_of(task: &Task) -> Option<String> {
-    task.verification
-        .as_ref()
-        .map(|verdict| verdict.issues.join("; "))
-        .filter(|issues| !issues.is_empty())
+    let verification = task.verification.as_ref()?;
+    let reason = match verification.verdict {
+        Verdict::Pass => return None,
+        Verdict::Fail | Verdict::Partial => verification.gaps.join("; "),
+        // The reply carried no parseable verdict statement.
+        Verdict::SchemaError => verification.issues.join("; "),
+    };
+    (!reason.is_empty()).then_some(reason)
+}
+
+/// The last parent report a task's session log recorded, or `None` when the log
+/// is missing, unreadable or holds no report yet.
+fn persisted_report(store: &ProjectStore, task: &Task) -> Option<String> {
+    let raw = std::fs::read_to_string(store.session_path(task.id)).ok()?;
+    raw.lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["kind"] == "task_report")
+        .filter_map(|entry| entry["report"].as_str().map(str::to_string))
+        .next_back()
+}
+
+/// The terminal reason a parent report recorded, e.g. `paused(no_progress)`,
+/// `blocked: …` or `role_mismatch: …`.
+///
+/// ponytail: reads the `error_message:` line of the formatted report, so a
+/// reason spanning several lines shows only its first; the report printed below
+/// it keeps the whole text.
+fn report_reason(report: &str) -> Option<&str> {
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix("error_message: "))
+        .filter(|reason| !reason.trim().is_empty())
+}
+
+/// Label of a verifier verdict; `schema error` is the host's own outcome for a
+/// reply that carried no parseable `VERDICT:` statement.
+fn verdict_label(verdict: Verdict) -> &'static str {
+    match verdict {
+        Verdict::Pass => "PASS",
+        Verdict::Fail => "FAIL",
+        Verdict::Partial => "PARTIAL",
+        Verdict::SchemaError => "schema error",
+    }
 }
 
 // ----- run -----------------------------------------------------------------
@@ -442,15 +532,15 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
         project.agents.insert(0, agent);
         AgentAssignment::single("mock")
     } else if let Some(id) = &args.agent {
-        let known = project.agents.iter().any(|agent| agent.id == *id) || registry.get(id).is_some();
+        let known =
+            project.agents.iter().any(|agent| agent.id == *id) || registry.get(id).is_some();
         if !known {
             bail!("unknown agent `{id}`: it is configured neither in the project nor in the registry (`ocean agents list`)");
         }
         AgentAssignment::single(id.clone())
     } else {
-        AgentAssignment::for_project(&project).context(
-            "the project has no agent configured: pass --agent <ID> or --mock",
-        )?
+        AgentAssignment::for_project(&project)
+            .context("the project has no agent configured: pass --agent <ID> or --mock")?
     };
 
     let config = OrchestratorConfig {
@@ -524,7 +614,11 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
         eprintln!(
             "ocean: {unfinished} of {} task(s) did not complete{}",
             summary.tasks.len(),
-            if summary.cancelled { " (the run was cancelled)" } else { "" }
+            if summary.cancelled {
+                " (the run was cancelled)"
+            } else {
+                ""
+            }
         );
         return Ok(ExitCode::FAILURE);
     }
@@ -545,25 +639,51 @@ fn print_event(orchestrator: &Orchestrator, event: &Event, as_json: bool) -> Res
                 .find(|task| task.id == *task_id)
                 .map(|task| task.title.clone())
                 .unwrap_or_default();
-            outln!("[task {}] {} title={title:?}", short(&task_id.to_string()), snake(state));
+            outln!(
+                "[task {}] {} title={title:?}",
+                short(&task_id.to_string()),
+                snake(state)
+            );
         }
-        Event::AgentOutput { agent_id, chunk, .. } => {
+        Event::AgentOutput {
+            agent_id, chunk, ..
+        } => {
             for line in chunk.lines() {
                 outln!("  [{agent_id}] {line}");
             }
         }
         Event::LockAcquired { task_id, paths } => {
-            let paths: Vec<String> = paths.iter().map(|path| path.display().to_string()).collect();
-            outln!("[task {}] lock acquired: {}", short(&task_id.to_string()), paths.join(", "));
+            let paths: Vec<String> = paths
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            outln!(
+                "[task {}] lock acquired: {}",
+                short(&task_id.to_string()),
+                paths.join(", ")
+            );
         }
         Event::LockReleased { task_id } => {
             outln!("[task {}] lock released", short(&task_id.to_string()));
         }
-        Event::Verification { task_id, passed, issues } => {
+        Event::Verification {
+            task_id,
+            passed,
+            issues,
+        } => {
             let verdict = if *passed { "passed" } else { "failed" };
-            outln!("[task {}] verification {verdict}", short(&task_id.to_string()));
+            outln!(
+                "[task {}] verification {verdict}",
+                short(&task_id.to_string())
+            );
             for issue in issues {
                 outln!("    issue: {issue}");
+            }
+        }
+        Event::TaskReport { task_id, report } => {
+            outln!("[task {}] parent report:", short(&task_id.to_string()));
+            for line in report.lines() {
+                outln!("    {line}");
             }
         }
         Event::ProjectUpdated { project_id } => outln!("project {project_id} updated"),
@@ -596,7 +716,7 @@ fn print_summary(summary: &RunSummary, as_json: bool) -> Result<()> {
             task.attempts,
             &snake(&task.state),
             &task.title,
-            task.reason.as_deref(),
+            &Detail::of_summary(task),
         );
     }
     Ok(())
@@ -644,15 +764,17 @@ fn mock_agent_command() -> Result<String> {
     {
         candidates.push(dir.join("ocean-mock-agent"));
     }
-    candidates.push(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/ocean-mock-agent"),
-    );
+    candidates
+        .push(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/ocean-mock-agent"));
     for candidate in &candidates {
         if candidate.is_file() {
             return Ok(candidate.to_string_lossy().into_owned());
         }
     }
-    let tried: Vec<String> = candidates.iter().map(|path| path.display().to_string()).collect();
+    let tried: Vec<String> = candidates
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect();
     bail!(
         "cannot find the mock agent: set OCEAN_MOCK_AGENT or build it with \
          `cargo build -p ocean-mock-agent` (tried {})",
@@ -660,15 +782,7 @@ fn mock_agent_command() -> Result<String> {
     )
 }
 
-fn row(
-    id: &str,
-    role: &str,
-    batch: u32,
-    attempts: u32,
-    state: &str,
-    title: &str,
-    reason: Option<&str>,
-) {
+fn row(id: &str, role: &str, batch: u32, attempts: u32, state: &str, title: &str, detail: &Detail) {
     outln!(
         "  {:<8} {:<9} batch {:<3} attempts {:<3} {:<19} {title}",
         short(id),
@@ -677,8 +791,17 @@ fn row(
         attempts,
         state
     );
-    if let Some(reason) = reason {
+    if let Some(verdict) = detail.verdict {
+        outln!("           verdict: {verdict}");
+    }
+    if let Some(reason) = &detail.reason {
         outln!("           reason: {reason}");
+    }
+    if let Some(report) = &detail.report {
+        outln!("           report:");
+        for line in report.lines() {
+            outln!("             {line}");
+        }
     }
 }
 
@@ -716,6 +839,7 @@ fn slug(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ocean_core::domain::{Role, VerificationResult};
 
     #[test]
     fn slug_lowercases_and_collapses_separators() {
@@ -736,5 +860,57 @@ mod tests {
     fn snake_renders_the_serialised_name() {
         assert_eq!(snake(&TaskState::AwaitingCompletion), "awaiting_completion");
         assert_eq!(snake(&RunState::Finished), "finished");
+    }
+
+    #[test]
+    fn every_verdict_has_its_own_label() {
+        assert_eq!(verdict_label(Verdict::Pass), "PASS");
+        assert_eq!(verdict_label(Verdict::Fail), "FAIL");
+        assert_eq!(verdict_label(Verdict::Partial), "PARTIAL");
+        assert_eq!(verdict_label(Verdict::SchemaError), "schema error");
+    }
+
+    #[test]
+    fn a_persisted_reason_branches_on_the_verdict_and_not_on_the_gaps() {
+        let mut task = Task::new("t", "p", Role::Coder);
+        task.verification = Some(VerificationResult::new(
+            Verdict::Pass,
+            vec!["a bullet the verifier mentioned".to_string()],
+            "VERDICT: PASS".to_string(),
+        ));
+        assert_eq!(
+            reason_of(&task),
+            None,
+            "a PASS carries gaps that are no issues"
+        );
+
+        task.verification = Some(VerificationResult::new(
+            Verdict::Partial,
+            vec!["evidence is missing".to_string()],
+            "VERDICT: PARTIAL".to_string(),
+        ));
+        assert_eq!(reason_of(&task).as_deref(), Some("evidence is missing"));
+
+        task.verification = Some(VerificationResult::new(
+            Verdict::SchemaError,
+            Vec::new(),
+            "looks fine to me".to_string(),
+        ));
+        assert!(
+            reason_of(&task).is_some_and(|reason| reason.contains("could not be parsed")),
+            "a schema error must say the verdict was unreadable"
+        );
+    }
+
+    #[test]
+    fn a_report_hands_back_the_terminal_reason_it_recorded() {
+        let report = "run_status: failed\n\
+                      model_verdict: missing\n\
+                      error_message: paused(no_progress)\n";
+        assert_eq!(report_reason(report), Some("paused(no_progress)"));
+        assert_eq!(
+            report_reason("run_status: completed\nerror_message: \n"),
+            None
+        );
     }
 }

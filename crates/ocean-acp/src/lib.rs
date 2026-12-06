@@ -11,7 +11,7 @@ mod error;
 mod permission;
 
 pub use client::{
-    AgentConnection, AgentSession, ClientOptions, PromptOutcome, SessionUpdate, StopReason, spawn,
+    spawn, AgentConnection, AgentSession, ClientOptions, PromptOutcome, SessionUpdate, StopReason,
 };
 pub use error::AcpError;
 pub use permission::{

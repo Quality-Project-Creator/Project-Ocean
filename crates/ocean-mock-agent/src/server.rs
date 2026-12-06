@@ -21,7 +21,7 @@ use agent_client_protocol::{
 };
 use tokio::sync::watch;
 
-use crate::directives::{self, Directives};
+use crate::directives::{self, Directives, Turn};
 
 /// Directives for callers that cannot control the prompt text. Only read when
 /// the prompt itself carries no directive.
@@ -30,6 +30,9 @@ const DIRECTIVES_ENV: &str = "OCEAN_MOCK_DIRECTIVES";
 struct Session {
     cwd: PathBuf,
     prompts: u32,
+    /// Final-reply turns this session answered, so
+    /// `MOCK:empty_final_reply_first=N` can empty only the first N of them.
+    finals: u32,
     /// Set by `session/cancel`, cleared by the next prompt.
     cancel: watch::Sender<bool>,
 }
@@ -50,6 +53,7 @@ impl State {
         let session = Session {
             cwd,
             prompts: 0,
+            finals: 0,
             cancel: watch::channel(false).0,
         };
         self.sessions.lock().unwrap().insert(id.clone(), session);
@@ -101,7 +105,11 @@ pub fn agent() -> impl ConnectTo<Client> {
                 let state = state.clone();
                 async move |request: PromptRequest, responder, cx: ConnectionTo<Client>| {
                     let session_id = request.session_id.clone();
-                    let (cwd, index, cancel) = {
+                    let prompt = prompt_text(&request.prompt);
+                    // A final-reply turn is the gate after an accepted
+                    // completion proposal, not another round of work.
+                    let final_reply = directives::is_final_reply(&prompt);
+                    let (cwd, index, finals, cancel) = {
                         let mut sessions = state.sessions.lock().unwrap();
                         let Some(session) = sessions.get_mut(&session_id) else {
                             return responder.respond_with_error(
@@ -109,19 +117,30 @@ pub fn agent() -> impl ConnectTo<Client> {
                                     .data(format!("unknown session `{session_id}`")),
                             );
                         };
-                        session.prompts += 1;
+                        if final_reply {
+                            session.finals += 1;
+                        } else {
+                            session.prompts += 1;
+                        }
                         session.cancel.send_replace(false);
-                        (session.cwd.clone(), session.prompts, session.cancel.subscribe())
+                        (
+                            session.cwd.clone(),
+                            session.prompts,
+                            session.finals,
+                            session.cancel.subscribe(),
+                        )
                     };
-                    let prompt = prompt_text(&request.prompt);
                     let from_prompt = Directives::parse(&prompt);
                     let directives = if from_prompt.is_empty() {
                         Directives::parse(&std::env::var(DIRECTIVES_ENV).unwrap_or_default())
                     } else {
                         from_prompt
                     };
-                    let verdict = directives::answers_a_verdict(&directives, &prompt);
-                    let verdicts = state.verdicts.fetch_add(u32::from(verdict), Ordering::SeqCst);
+                    let verdict = directives::answers_a_verdict(&directives, &prompt, index);
+                    let verdicts = state
+                        .verdicts
+                        .fetch_add(u32::from(verdict), Ordering::SeqCst);
+                    let turn = directives::turn(&directives, &prompt, index, verdicts, finals);
                     // The turn runs in its own task so a slow prompt neither
                     // blocks the dispatch loop nor delays `session/cancel`.
                     cx.spawn(run_turn(
@@ -130,9 +149,7 @@ pub fn agent() -> impl ConnectTo<Client> {
                         session_id,
                         cwd,
                         index,
-                        directives,
-                        prompt,
-                        verdicts,
+                        turn,
                         cancel,
                     ))
                 }
@@ -151,19 +168,16 @@ pub fn agent() -> impl ConnectTo<Client> {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     cx: ConnectionTo<Client>,
     responder: Responder<PromptResponse>,
     session_id: SessionId,
     cwd: PathBuf,
     index: u32,
-    directives: Directives,
-    prompt: String,
-    verdicts: u32,
+    turn: Turn,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<()> {
-    if let Some(ms) = directives.delay_ms {
+    if let Some(ms) = turn.delay_ms {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(ms)) => {}
             _ = wait_for_cancel(&mut cancel) => {}
@@ -174,13 +188,13 @@ async fn run_turn(
         return responder.respond(PromptResponse::new(StopReason::Cancelled));
     }
 
-    for (path, content) in &directives.writes {
+    for (path, content) in &turn.writes {
         write_file(&cwd, path, content);
     }
 
     // One `session/update` per line, so a client's streaming path sees several
-    // chunks that concatenate back into the answer.
-    for chunk in directives::reply(&directives, &prompt, index, verdicts).split_inclusive('\n') {
+    // chunks that concatenate back into the answer. An empty answer streams none.
+    for chunk in turn.text.split_inclusive('\n') {
         cx.send_notification(SessionNotification::new(
             session_id.clone(),
             SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
@@ -229,11 +243,17 @@ fn write_file(cwd: &Path, relative: &str, content: &str) {
     let target = cwd.join(path);
     if let Some(parent) = target.parent() {
         if let Err(error) = std::fs::create_dir_all(parent) {
-            eprintln!("ocean-mock-agent: cannot create {}: {error}", parent.display());
+            eprintln!(
+                "ocean-mock-agent: cannot create {}: {error}",
+                parent.display()
+            );
             return;
         }
     }
     if let Err(error) = std::fs::write(&target, content) {
-        eprintln!("ocean-mock-agent: cannot write {}: {error}", target.display());
+        eprintln!(
+            "ocean-mock-agent: cannot write {}: {error}",
+            target.display()
+        );
     }
 }

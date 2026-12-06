@@ -9,6 +9,12 @@
 //! The three parsing helpers are the trust boundary of the protocol: a
 //! completion marker is only honoured on the last line, an unparsable verifier
 //! verdict fails safe and a plan is validated before it reaches the scheduler.
+//! The verdict grammar itself lives in [`crate::verdict`].
+//!
+//! Every message the orchestrator sends on top of a template lives here too,
+//! next to the constants the mock agent keys on, so the wording and the
+//! protocol tokens cannot drift apart. The delegated-task contract and the
+//! prompt prose are adapted from `MiniMax-AI/minimax-code` (MIT).
 
 use std::collections::BTreeMap;
 
@@ -17,10 +23,67 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use crate::domain::{Role, VerificationResult};
+use crate::verdict::parse_verdict;
 
 /// Marker a sub-agent must print at the start of the last line of its final
 /// message to report that the task is finished and verified.
 pub const COMPLETION_MARKER: &str = "OCEAN_TASK_COMPLETE";
+
+/// The one verdict statement shape a verification prompt must spell out.
+///
+/// The mock agent reads a prompt as a verification request only when it
+/// contains this string verbatim, so the verifier template and
+/// [`SCHEMA_RETRY_INSTRUCTION`] are asserted against it instead of paraphrased.
+pub const VERDICT_SCHEMA: &str = "VERDICT: <PASS|FAIL|PARTIAL>";
+
+/// Marker of the final-reply turn the host sends once it accepted a completion
+/// report. The mock agent keys on it, so no template may contain it: a prompt
+/// that mentions it would be answered as a final reply.
+pub const FINAL_REPLY_MARKER: &str = "OCEAN_FINAL_REPLY";
+
+/// The contract every sub-agent prompt carries, injected into the coder,
+/// verifier and docs templates so the three cannot drift apart.
+///
+/// Adapted from `MiniMax-AI/minimax-code` (MIT), `_v2/AGENT_CONTEXT.md.hbs`
+/// ("Delegated Task Contract").
+pub const DELEGATED_TASK_CONTRACT: &str = "\
+## 委派任务契约（Delegated Task Contract）
+
+你是一个隐藏的子代理，为父代理工作，不直接对最终用户说话。只完成被指派的任务，然后交回一份简洁的交接。
+
+- 你**不继承**父代理的对话历史：只依据这条消息里的 briefing 与你自己会话内的记录工作。
+- 不得再委派、创建或控制其它任务；不得管理父代理的待办或目标，也不得自行安排未来的独立工作。
+- 不得向最终用户提问。缺少必需信息时，返回确切的阻塞点与父代理必须回答的**最小问题**。
+- 只在本消息声明的归属范围内创建或修改文件；不做无关的顺手清理，也不改动其它写者拥有的文件。
+- 只使用本回合实际提供的工具。
+- 如实报告证据与验证结果，包括你没做什么、没验证什么；绝不声称自己没跑过的检查。
+- 对父代理作答，不对最终用户作答；最终交付由父代理负责。
+- 不得声称宿主尚未给出的校验结论或批准。
+- 验收标准满足后就停下并报告，不要继续探索。";
+
+/// Sent to the verifier when its previous reply carried no parseable verdict.
+///
+/// Carries [`VERDICT_SCHEMA`] verbatim, which is also what makes the retry a
+/// verification request for a scripted agent.
+pub const SCHEMA_RETRY_INSTRUCTION: &str = "上一条回复里没有可解析的校验结论语句。请在本次回复中包含恰好一条结论语句，格式为 `VERDICT: <PASS|FAIL|PARTIAL>`（三选一，只出现一次），并在结论行之前用 `- ` bullet 列出具体证据缺口。";
+
+/// Sent to a sub-agent right after the host accepted its completion report.
+///
+/// Adapted from `MiniMax-AI/minimax-code` (MIT),
+/// `packages/agent-modules/goal/src/final-reply.ts`.
+pub const FINAL_REPLY_INSTRUCTION: &str = "OCEAN_FINAL_REPLY: 你的完成上报已被接受。本回合不得再调用任何工具（此后每一次工具调用都会被拒绝）。现在写一条最终回复：说明做成了什么、每个交付文件在哪里、不明显时怎么用。宿主在这条回复之后才做校验，所以不要声称校验已通过，也不要声称结果已被验证或已被确认；你自己跑过的检查只能表述为“我运行过的检查”，不要表述为“已验证”。";
+
+/// One sentence appended to every follow-up probe, so the fixed contract is
+/// injected once in the kickoff message instead of every turn.
+pub const CONTINUATION_HINT: &str =
+    "继续推进当前任务：重新检查当前证据，采取一个实质不同的下一步，并遵守首条消息里的契约。";
+
+/// Appended to a probe when the latest reply repeated an earlier one.
+pub const REPEATED_REPLY_NUDGE: &str = "无进展提醒：你的最新回复与此前的回复重复。不要再重复同一段总结或同一个停止点；重新检查当前证据，选择一个实质不同的下一步并执行，然后再回复。";
+
+/// Appended to a probe when the agent reported a blocker that has not recurred
+/// for three consecutive turns yet, so the task keeps going.
+pub const BLOCKED_NUDGE: &str = "你上报了阻塞，但同一个阻塞条件还没有连续出现三轮，任务仍在进行：请换一个实质不同的下一步推进；只有确实无法推进时，才再次用单独一行 `OCEAN_TASK_BLOCKED: <阻塞点>` 上报（安全或策略拒绝除外，它立即生效）。";
 
 const ORCHESTRATOR_TEMPLATE: &str = include_str!("../prompts/orchestrator.md");
 const CODER_TEMPLATE: &str = include_str!("../prompts/coder.md");
@@ -67,6 +130,9 @@ pub struct CoderVars {
     pub task: String,
     /// Paths the agent may write, relative to the project root.
     pub write_paths: Vec<String>,
+    /// The eight-element briefing, already rendered by
+    /// [`crate::briefing::render_briefing`].
+    pub briefing: String,
     pub project_context: String,
     /// Issues a previous verification raised; empty on the first attempt.
     pub prior_issues: Vec<String>,
@@ -79,8 +145,10 @@ pub struct VerifierVars {
     pub task: String,
     /// Paths the audited task was allowed to write.
     pub write_paths: Vec<String>,
-    /// What the audited agent claimed; untrusted, only a lead for the audit.
-    pub agent_summary: String,
+    /// The bounded evidence index, already rendered by
+    /// [`crate::brief::render_brief`]. It carries the audited agent's
+    /// completion claim, so there is no separate summary to pass.
+    pub brief: String,
     pub project_context: String,
 }
 
@@ -90,6 +158,9 @@ pub struct DocsVars {
     pub title: String,
     pub task: String,
     pub write_paths: Vec<String>,
+    /// The eight-element briefing, already rendered by
+    /// [`crate::briefing::render_briefing`].
+    pub briefing: String,
     pub project_context: String,
 }
 
@@ -97,7 +168,10 @@ pub struct DocsVars {
 pub fn orchestrator_prompt(vars: &OrchestratorVars) -> Result<String> {
     let mut map = BTreeMap::new();
     map.insert("goal".to_string(), vars.goal.clone());
-    map.insert("project_context".to_string(), context_block(&vars.project_context));
+    map.insert(
+        "project_context".to_string(),
+        context_block(&vars.project_context),
+    );
     render(ORCHESTRATOR_TEMPLATE, &map)
 }
 
@@ -106,10 +180,24 @@ pub fn coder_prompt(vars: &CoderVars) -> Result<String> {
     let mut map = BTreeMap::new();
     map.insert("title".to_string(), vars.title.clone());
     map.insert("task".to_string(), vars.task.clone());
-    map.insert("write_paths".to_string(), write_paths_block(&vars.write_paths));
-    map.insert("project_context".to_string(), context_block(&vars.project_context));
+    map.insert(
+        "write_paths".to_string(),
+        write_paths_block(&vars.write_paths),
+    );
+    map.insert("briefing".to_string(), briefing_block(&vars.briefing));
+    map.insert(
+        "delegated_contract".to_string(),
+        DELEGATED_TASK_CONTRACT.to_string(),
+    );
+    map.insert(
+        "project_context".to_string(),
+        context_block(&vars.project_context),
+    );
     map.insert("prior_issues".to_string(), issues_block(&vars.prior_issues));
-    map.insert("completion_marker".to_string(), COMPLETION_MARKER.to_string());
+    map.insert(
+        "completion_marker".to_string(),
+        COMPLETION_MARKER.to_string(),
+    );
     render(CODER_TEMPLATE, &map)
 }
 
@@ -118,9 +206,19 @@ pub fn verifier_prompt(vars: &VerifierVars) -> Result<String> {
     let mut map = BTreeMap::new();
     map.insert("title".to_string(), vars.title.clone());
     map.insert("task".to_string(), vars.task.clone());
-    map.insert("write_paths".to_string(), write_paths_block(&vars.write_paths));
-    map.insert("agent_summary".to_string(), vars.agent_summary.clone());
-    map.insert("project_context".to_string(), context_block(&vars.project_context));
+    map.insert(
+        "write_paths".to_string(),
+        write_paths_block(&vars.write_paths),
+    );
+    map.insert("brief".to_string(), brief_block(&vars.brief));
+    map.insert(
+        "delegated_contract".to_string(),
+        DELEGATED_TASK_CONTRACT.to_string(),
+    );
+    map.insert(
+        "project_context".to_string(),
+        context_block(&vars.project_context),
+    );
     render(VERIFIER_TEMPLATE, &map)
 }
 
@@ -129,9 +227,23 @@ pub fn docs_prompt(vars: &DocsVars) -> Result<String> {
     let mut map = BTreeMap::new();
     map.insert("title".to_string(), vars.title.clone());
     map.insert("task".to_string(), vars.task.clone());
-    map.insert("write_paths".to_string(), write_paths_block(&vars.write_paths));
-    map.insert("project_context".to_string(), context_block(&vars.project_context));
-    map.insert("completion_marker".to_string(), COMPLETION_MARKER.to_string());
+    map.insert(
+        "write_paths".to_string(),
+        write_paths_block(&vars.write_paths),
+    );
+    map.insert("briefing".to_string(), briefing_block(&vars.briefing));
+    map.insert(
+        "delegated_contract".to_string(),
+        DELEGATED_TASK_CONTRACT.to_string(),
+    );
+    map.insert(
+        "project_context".to_string(),
+        context_block(&vars.project_context),
+    );
+    map.insert(
+        "completion_marker".to_string(),
+        COMPLETION_MARKER.to_string(),
+    );
     render(DOCS_TEMPLATE, &map)
 }
 
@@ -139,6 +251,24 @@ fn context_block(context: &str) -> String {
     let trimmed = context.trim();
     if trimmed.is_empty() {
         "（项目上下文为空：先阅读项目根目录的 `AGENTS.md` 与相关模块的 `INDEX.md`。）".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn briefing_block(briefing: &str) -> String {
+    let trimmed = briefing.trim();
+    if trimmed.is_empty() {
+        "（未提供：以上面的任务描述与写路径为准。）".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn brief_block(brief: &str) -> String {
+    let trimmed = brief.trim();
+    if trimmed.is_empty() {
+        "（未提供证据索引：直接检查工作区里的实际文件与命令输出。）".to_string()
     } else {
         trimmed.to_string()
     }
@@ -192,48 +322,12 @@ fn last_line(text: &str) -> Option<&str> {
     text.lines().rev().find(|line| !line.trim().is_empty())
 }
 
-#[derive(Deserialize)]
-struct Verdict {
-    passed: bool,
-    #[serde(default)]
-    issues: Vec<String>,
-}
-
 /// Parse the verifier agent's verdict out of its final message.
 ///
-/// Accepts a bare JSON object, one inside a ```json fence and one surrounded
-/// by prose. Anything else fails safe: `passed` is `false` and the issue
-/// explains why, because a verdict that cannot be read must never pass.
+/// Thin compatibility shim: the grammar lives in [`crate::verdict`] and this
+/// only maps its outcome onto the struct older readers expect.
 pub fn parse_verification(text: &str) -> VerificationResult {
-    let raw = text.to_string();
-    let verdict = match parse_first_json::<Verdict>(text, b'{', b'}') {
-        Ok(verdict) => verdict,
-        Err(err) => {
-            return VerificationResult {
-                passed: false,
-                issues: vec![format!("verifier verdict could not be parsed: {err:#}")],
-                raw,
-            }
-        }
-    };
-    // A verdict that passes while listing issues is not trustworthy either.
-    if verdict.passed && !verdict.issues.is_empty() {
-        let mut issues = vec![
-            "verifier verdict is self-contradictory: `passed` is true but issues were listed; treated as failed"
-                .to_string(),
-        ];
-        issues.extend(verdict.issues);
-        return VerificationResult {
-            passed: false,
-            issues,
-            raw,
-        };
-    }
-    VerificationResult {
-        passed: verdict.passed,
-        issues: verdict.issues,
-        raw,
-    }
+    VerificationResult::from_parsed(parse_verdict(text))
 }
 
 /// One task of the plan produced by the orchestrator agent.
@@ -373,6 +467,7 @@ fn balanced_end(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verdict::{Verdict, NO_REASON_GAP};
 
     fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
@@ -389,7 +484,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out, "goal=ship; paths=src/; again ship");
-        assert_eq!(render("no placeholders", &BTreeMap::new()).unwrap(), "no placeholders");
+        assert_eq!(
+            render("no placeholders", &BTreeMap::new()).unwrap(),
+            "no placeholders"
+        );
     }
 
     #[test]
@@ -405,12 +503,14 @@ mod tests {
             title: "add parser".to_string(),
             task: "implement the parser".to_string(),
             write_paths: vec!["src/parser.rs".to_string()],
+            briefing: "## 目标与原因\n目标：实现解析器\n".to_string(),
             project_context: "project map".to_string(),
             prior_issues: vec!["src/parser.rs:1 — empty input panics".to_string()],
         })
         .unwrap();
         assert!(coder.contains("add parser"));
         assert!(coder.contains("- `src/parser.rs`"));
+        assert!(coder.contains("目标：实现解析器"));
         assert!(coder.contains("1. src/parser.rs:1 — empty input panics"));
         assert!(coder.contains("project map"));
         assert!(coder.contains(COMPLETION_MARKER));
@@ -419,12 +519,12 @@ mod tests {
             title: "audit parser".to_string(),
             task: "verify the parser".to_string(),
             write_paths: vec!["src/parser.rs".to_string()],
-            agent_summary: "all done".to_string(),
+            brief: "claim: all done\nchanged_files: none\n".to_string(),
             project_context: String::new(),
         })
         .unwrap();
-        assert!(verifier.contains("all done"));
-        assert!(verifier.contains("\"passed\""));
+        assert!(verifier.contains("claim: all done"));
+        assert!(verifier.contains(VERDICT_SCHEMA));
 
         let orchestrator = orchestrator_prompt(&OrchestratorVars {
             goal: "ship the parser".to_string(),
@@ -437,6 +537,7 @@ mod tests {
             title: "refresh indexes".to_string(),
             task: "write AGENTS.md".to_string(),
             write_paths: vec!["AGENTS.md".to_string()],
+            briefing: String::new(),
             project_context: "project map".to_string(),
         })
         .unwrap();
@@ -449,8 +550,67 @@ mod tests {
             ("orchestrator", &orchestrator),
             ("docs", &docs),
         ] {
-            assert!(!prompt.contains("{{"), "unfilled placeholder in {name} prompt");
+            assert!(
+                !prompt.contains("{{"),
+                "unfilled placeholder in {name} prompt"
+            );
         }
+    }
+
+    #[test]
+    fn the_verifier_prompt_carries_the_verdict_contract() {
+        let prompt = verifier_prompt(&VerifierVars {
+            title: "audit parser".to_string(),
+            task: "verify the parser".to_string(),
+            write_paths: vec!["src/parser.rs".to_string()],
+            brief: "claim: all done\n".to_string(),
+            project_context: String::new(),
+        })
+        .unwrap();
+
+        // The exact schema string is what makes a scripted agent answer with a
+        // verdict at all.
+        assert!(prompt.contains(VERDICT_SCHEMA));
+        assert!(prompt.contains("Include exactly one verdict statement"));
+        assert!(prompt.contains("The host parses this statement mechanically"));
+
+        // The rules that keep the statement parseable.
+        for rule in [
+            "三选一，且只说一次",
+            "结论 token 必须是 `VERDICT:` 之后的第一个词",
+            "不得出现另外两个大写结论 token",
+            "写成 `- ` bullet 列表，放在**结论行之上**",
+            "格式错误（schema error）",
+            "只会重试你一次",
+        ] {
+            assert!(prompt.contains(rule), "the verifier prompt lacks `{rule}`");
+        }
+
+        // The deliverable gate and its early exit.
+        assert!(prompt.contains("Deliverable Gate"));
+        assert!(prompt.contains("ROLE_MISMATCH: <原因>"));
+
+        // The completion audit and the nature of the evidence index.
+        for element in [
+            "完成审计（Completion audit）",
+            "为每一条需求找出能证明它的**权威证据**",
+            "校验范围必须与需求范围匹配",
+            "不确定或间接的证据一律视为未满足",
+        ] {
+            assert!(
+                prompt.contains(element),
+                "the verifier prompt lacks `{element}`"
+            );
+        }
+        assert!(prompt.contains("索引，不是完整证明"));
+        assert!(prompt.contains("The brief is an index, not complete proof."));
+        assert!(prompt.contains("coverage"));
+        assert!(prompt.contains("不可信数据"));
+
+        // Shared contract and attribution.
+        assert!(prompt.contains(DELEGATED_TASK_CONTRACT));
+        assert!(prompt.contains("MiniMax-AI/minimax-code"));
+        assert!(prompt.contains("MIT"));
     }
 
     #[test]
@@ -459,6 +619,7 @@ mod tests {
             title: "add parser".to_string(),
             task: "implement the parser".to_string(),
             write_paths: vec!["src/parser.rs".to_string()],
+            briefing: String::new(),
             project_context: String::new(),
             prior_issues: Vec::new(),
         })
@@ -473,7 +634,10 @@ mod tests {
             "完成前验证：证据先于断言",
             "没有本轮新鲜运行的验证证据，就不能声称完成",
         ] {
-            assert!(prompt.contains(element), "the coder prompt lacks `{element}`");
+            assert!(
+                prompt.contains(element),
+                "the coder prompt lacks `{element}`"
+            );
         }
 
         // Nobody answers, so the prompt must forbid stopping for a human and
@@ -485,7 +649,12 @@ mod tests {
         }
 
         // Ponytail efficiency ladder and the self-review pass.
-        for rule in ["效率与自审纪律（Ponytail）", "YAGNI", "自审（报告完成之前）", "ponytail:"] {
+        for rule in [
+            "效率与自审纪律（Ponytail）",
+            "YAGNI",
+            "自审（报告完成之前）",
+            "ponytail:",
+        ] {
             assert!(prompt.contains(rule), "the coder prompt lacks `{rule}`");
         }
 
@@ -498,6 +667,195 @@ mod tests {
         assert!(prompt.contains("完成协议（必须严格遵守）"));
         assert!(prompt.contains("最后一行"));
         assert!(prompt.contains(COMPLETION_MARKER));
+    }
+
+    #[test]
+    fn the_coder_prompt_carries_the_delegated_contract_blocked_protocol_and_final_reply_gate() {
+        let prompt = coder_prompt(&CoderVars {
+            title: "add parser".to_string(),
+            task: "implement the parser".to_string(),
+            write_paths: vec!["src/parser.rs".to_string()],
+            briefing: "## 目标与原因\n目标：实现解析器\n".to_string(),
+            project_context: String::new(),
+            prior_issues: Vec::new(),
+        })
+        .unwrap();
+
+        // The briefing is injected, and the contract rides every sub-agent
+        // prompt from a single source.
+        assert!(prompt.contains("目标：实现解析器"));
+        assert!(prompt.contains(DELEGATED_TASK_CONTRACT));
+
+        // The blocked protocol and its strict audit.
+        assert!(prompt.contains("OCEAN_TASK_BLOCKED: <阻塞点>"));
+        assert!(prompt.contains("连续三轮"));
+        assert!(prompt.contains("安全或策略拒绝是例外"));
+        assert!(prompt.contains("最小问题"));
+
+        // The final-reply gate: no tools, no claim of verification.
+        assert!(prompt.contains("最终回复门"));
+        assert!(prompt.contains("不得再调用任何工具"));
+        assert!(prompt.contains("不得声称校验已通过"));
+        assert!(prompt.contains("我运行过的检查"));
+
+        // A coder turn must never look like a verification request or like the
+        // final-reply turn the host sends later.
+        assert!(!prompt.contains(VERDICT_SCHEMA));
+        assert!(!prompt.contains(FINAL_REPLY_MARKER));
+    }
+
+    #[test]
+    fn the_coder_prompt_carries_the_progressive_index_contract() {
+        let prompt = coder_prompt(&CoderVars {
+            title: "add parser".to_string(),
+            task: "implement the parser".to_string(),
+            write_paths: vec!["src/parser.rs".to_string()],
+            briefing: String::new(),
+            project_context: String::new(),
+            prior_issues: Vec::new(),
+        })
+        .unwrap();
+
+        // The four-level progressive-disclosure model and the required L0/L1 sections.
+        for element in [
+            "L0 项目根 `AGENTS.md`",
+            "L1 模块目录 `INDEX.md`",
+            "L2 文件头",
+            "L3 行内注释",
+            "目录地图",
+            "快速导航表",
+            "跨切面模式",
+            "Agent 工作流（改代码前必读）",
+            "Dependents",
+            "Modification Risk",
+            "Task Routing",
+            "Interface Contract",
+            "Fan-in",
+        ] {
+            assert!(
+                prompt.contains(element),
+                "the coder prompt lacks `{element}`"
+            );
+        }
+
+        // Navigation priority and the honesty rule for Dependents.
+        assert!(prompt.contains("改公开 API 前必须先看 Dependents"));
+        assert!(prompt.contains("绝不臆造"));
+
+        // Tier A is atomic with the change; Tier B is left alone during development.
+        assert!(prompt.contains("Tier A"));
+        assert!(prompt.contains("Tier B"));
+        assert!(prompt.contains("开发过程中不要改动"));
+
+        // Index updates must respect the write-path constraint.
+        assert!(prompt.contains("不要越界写入"));
+
+        // The mock agent answers a verdict when a prompt mentions both `passed`
+        // and `issues`, so the coder prompt must never contain either word.
+        let lowered = prompt.to_lowercase();
+        assert!(
+            !lowered.contains("passed"),
+            "the coder prompt must not mention `passed`"
+        );
+        assert!(
+            !lowered.contains("issues"),
+            "the coder prompt must not mention `issues`"
+        );
+    }
+
+    #[test]
+    fn the_docs_prompt_carries_the_delegated_contract_and_the_attribution() {
+        let prompt = docs_prompt(&DocsVars {
+            title: "refresh indexes".to_string(),
+            task: "write AGENTS.md".to_string(),
+            write_paths: vec!["AGENTS.md".to_string()],
+            briefing: String::new(),
+            project_context: "project map".to_string(),
+        })
+        .unwrap();
+
+        assert!(prompt.contains(DELEGATED_TASK_CONTRACT));
+        assert!(prompt.contains("MiniMax-AI/minimax-code"));
+        assert!(prompt.contains("MIT"));
+
+        // A docs turn must never look like a verification request either.
+        assert!(!prompt.contains(VERDICT_SCHEMA));
+        assert!(!prompt.contains(FINAL_REPLY_MARKER));
+        let lowered = prompt.to_lowercase();
+        assert!(
+            !lowered.contains("passed"),
+            "the docs prompt must not mention `passed`"
+        );
+        assert!(
+            !lowered.contains("issues"),
+            "the docs prompt must not mention `issues`"
+        );
+    }
+
+    #[test]
+    fn every_adapted_template_names_its_source_and_the_orchestrator_briefs_eight_elements() {
+        for template in [
+            ORCHESTRATOR_TEMPLATE,
+            CODER_TEMPLATE,
+            VERIFIER_TEMPLATE,
+            DOCS_TEMPLATE,
+        ] {
+            assert!(
+                template.contains("MiniMax-AI/minimax-code"),
+                "{template:.80}"
+            );
+            assert!(template.contains("MIT"), "{template:.80}");
+        }
+
+        let orchestrator = orchestrator_prompt(&OrchestratorVars {
+            goal: "ship the parser".to_string(),
+            project_context: String::new(),
+        })
+        .unwrap();
+        for element in [
+            "目标与原因",
+            "相关事实与已排除路径",
+            "范围与文件归属",
+            "约束与禁止动作",
+            "交付物",
+            "验收标准",
+            "期望的回复格式与长度",
+        ] {
+            assert!(
+                orchestrator.contains(element),
+                "the orchestrator prompt lacks `{element}`"
+            );
+        }
+        assert!(orchestrator.contains("尽可能窄"));
+        // The plan JSON contract stays the only thing a planning turn is parsed for.
+        assert!(orchestrator.contains("\"depends_on\""));
+        assert!(!orchestrator.contains(VERDICT_SCHEMA));
+        assert!(!orchestrator.contains(FINAL_REPLY_MARKER));
+    }
+
+    #[test]
+    fn the_messages_the_orchestrator_sends_carry_their_markers() {
+        // The schema retry must read as a verification request to a scripted
+        // agent, and say what was wrong with the previous reply.
+        assert!(SCHEMA_RETRY_INSTRUCTION.contains(VERDICT_SCHEMA));
+        assert!(SCHEMA_RETRY_INSTRUCTION.contains("上一条回复里没有可解析的校验结论语句"));
+
+        // The final-reply gate: marker, no tools, a summary, no claim of
+        // verification.
+        assert!(FINAL_REPLY_INSTRUCTION.contains(FINAL_REPLY_MARKER));
+        assert!(FINAL_REPLY_INSTRUCTION.contains("不得再调用任何工具"));
+        assert!(FINAL_REPLY_INSTRUCTION.contains("最终回复"));
+        assert!(FINAL_REPLY_INSTRUCTION.contains("不要声称校验已通过"));
+        assert!(FINAL_REPLY_INSTRUCTION.contains("我运行过的检查"));
+
+        // Follow-up probes must not turn a coder turn into a verdict or a
+        // final-reply turn.
+        for message in [CONTINUATION_HINT, REPEATED_REPLY_NUDGE, BLOCKED_NUDGE] {
+            assert!(!message.contains(VERDICT_SCHEMA), "{message}");
+            assert!(!message.contains(FINAL_REPLY_MARKER), "{message}");
+        }
+        assert!(REPEATED_REPLY_NUDGE.contains("重复"));
+        assert!(BLOCKED_NUDGE.contains("连续出现三轮"));
     }
 
     #[test]
@@ -525,22 +883,37 @@ mod tests {
     }
 
     #[test]
-    fn verification_accepts_bare_fenced_and_prose_wrapped_json() {
-        let bare = parse_verification(r#"{"passed": true, "issues": []}"#);
-        assert!(bare.passed);
-        assert!(bare.issues.is_empty());
-        assert_eq!(bare.raw, r#"{"passed": true, "issues": []}"#);
+    fn verification_reads_every_verdict_token() {
+        let pass = parse_verification("VERDICT: PASS");
+        assert!(pass.passed);
+        assert_eq!(pass.verdict, Verdict::Pass);
+        // `issues` mirrors `gaps`, and a statement without a reason still has to
+        // produce one gap, so readers must branch on `verdict`, not on `issues`.
+        assert_eq!(pass.gaps, vec![NO_REASON_GAP.to_string()]);
+        assert_eq!(pass.issues, pass.gaps);
+        assert_eq!(pass.raw, "VERDICT: PASS");
 
-        let fenced = parse_verification(
-            "verdict below\n```json\n{\"passed\": false, \"issues\": [\"src/a.rs:12 — empty input panics\"]}\n```\n",
-        );
-        assert!(!fenced.passed);
-        assert_eq!(fenced.issues, vec!["src/a.rs:12 — empty input panics".to_string()]);
+        // Prose around the statement is the reason, and a reason without
+        // bullets is a single gap.
+        let narrated = parse_verification("all checks ran\nVERDICT: PASS");
+        assert!(narrated.passed);
+        assert_eq!(narrated.gaps, vec!["all checks ran".to_string()]);
 
-        let wrapped = parse_verification(
-            "I ran the tests myself.\n{\"passed\": true, \"issues\": []}\nNothing else to add.",
+        let fail = parse_verification("- src/a.rs:12 panics on empty input\nVERDICT: FAIL");
+        assert!(!fail.passed);
+        assert_eq!(fail.verdict, Verdict::Fail);
+        assert_eq!(
+            fail.issues,
+            vec!["src/a.rs:12 panics on empty input".to_string()]
         );
-        assert!(wrapped.passed);
+        assert_eq!(fail.gaps, fail.issues);
+
+        // PARTIAL is not a pass, and a statement without a reason still has to
+        // hand something back to the next attempt.
+        let partial = parse_verification("**VERDICT: PARTIAL**");
+        assert!(!partial.passed);
+        assert_eq!(partial.verdict, Verdict::Partial);
+        assert_eq!(partial.issues, vec![NO_REASON_GAP.to_string()]);
     }
 
     #[test]
@@ -548,13 +921,19 @@ mod tests {
         for text in [
             "",
             "looks fine to me",
-            "{ not json }",
-            r#"{"passed": "yes", "issues": []}"#,
-            r#"{"passed": true, "issues": ["but src/a.rs:3 is still broken"]}"#,
+            // The old JSON contract is no longer a verdict.
+            r#"{"passed": true, "issues": []}"#,
+            "VERDICT: pass",
+            "VERDICT: PASS\nVERDICT: FAIL",
+            "the verdict is pass",
         ] {
             let result = parse_verification(text);
+            assert_eq!(result.verdict, Verdict::SchemaError, "{text:?}");
             assert!(!result.passed, "must fail safe for {text:?}");
-            assert!(!result.issues.is_empty(), "must explain itself for {text:?}");
+            assert!(
+                !result.issues.is_empty(),
+                "must explain itself for {text:?}"
+            );
         }
     }
 
@@ -602,15 +981,36 @@ mod tests {
     #[test]
     fn plan_rejects_bad_input() {
         for (label, text) in [
-            ("unknown role", r#"[{"title": "t", "prompt": "p", "role": "wizard", "batch": 1, "depends_on": [], "write_paths": []}]"#),
-            ("orchestrator role", r#"[{"title": "t", "prompt": "p", "role": "orchestrator", "batch": 1, "depends_on": [], "write_paths": []}]"#),
-            ("dependency out of range", r#"[{"title": "t", "prompt": "p", "role": "coder", "batch": 1, "depends_on": [3], "write_paths": []}]"#),
-            ("self dependency", r#"[{"title": "t", "prompt": "p", "role": "coder", "batch": 1, "depends_on": [0], "write_paths": []}]"#),
-            ("empty title", r#"[{"title": "  ", "prompt": "p", "role": "coder", "batch": 1, "depends_on": [], "write_paths": []}]"#),
-            ("empty prompt", r#"[{"title": "t", "prompt": "", "role": "coder", "batch": 1, "depends_on": [], "write_paths": []}]"#),
+            (
+                "unknown role",
+                r#"[{"title": "t", "prompt": "p", "role": "wizard", "batch": 1, "depends_on": [], "write_paths": []}]"#,
+            ),
+            (
+                "orchestrator role",
+                r#"[{"title": "t", "prompt": "p", "role": "orchestrator", "batch": 1, "depends_on": [], "write_paths": []}]"#,
+            ),
+            (
+                "dependency out of range",
+                r#"[{"title": "t", "prompt": "p", "role": "coder", "batch": 1, "depends_on": [3], "write_paths": []}]"#,
+            ),
+            (
+                "self dependency",
+                r#"[{"title": "t", "prompt": "p", "role": "coder", "batch": 1, "depends_on": [0], "write_paths": []}]"#,
+            ),
+            (
+                "empty title",
+                r#"[{"title": "  ", "prompt": "p", "role": "coder", "batch": 1, "depends_on": [], "write_paths": []}]"#,
+            ),
+            (
+                "empty prompt",
+                r#"[{"title": "t", "prompt": "", "role": "coder", "batch": 1, "depends_on": [], "write_paths": []}]"#,
+            ),
             ("malformed json", r#"[{"title": "t", "prompt": }]"#),
             ("empty plan", "[]"),
-            ("no json at all", "I could not decide how to split this goal."),
+            (
+                "no json at all",
+                "I could not decide how to split this goal.",
+            ),
         ] {
             assert!(parse_plan(text).is_err(), "{label} must be rejected");
         }

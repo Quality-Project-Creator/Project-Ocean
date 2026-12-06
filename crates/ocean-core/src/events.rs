@@ -33,6 +33,13 @@ pub enum Event {
         passed: bool,
         issues: Vec<String>,
     },
+    /// The structured parent report of a task that reached a terminal state.
+    /// `report` is the formatted `key: value` text the orchestrator hands to a
+    /// parent agent, so `ocean-core` stays free of the orchestrator's own types.
+    TaskReport {
+        task_id: Uuid,
+        report: String,
+    },
     ProjectUpdated {
         project_id: Uuid,
     },

@@ -7,14 +7,17 @@
 use std::ops::Range;
 
 use gpui::{
-    actions, fill, hsla, point, prelude::*, px, relative, rgb, size, App, Bounds, Context,
+    actions, div, fill, hsla, point, prelude::*, px, relative, rgb, size, App, Bounds, Context,
     CursorStyle, ElementId, ElementInputHandler, Entity, EntityInputHandler, FocusHandle,
     Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, PaintQuad,
     Pixels, Point, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
-    Window, div,
+    Window,
 };
 
-actions!(text_field, [Backspace, Delete, Left, Right, Home, End, SelectAll, Paste]);
+actions!(
+    text_field,
+    [Backspace, Delete, Left, Right, Home, End, SelectAll, Paste]
+);
 
 /// Key bindings of every text field; call once before the first window opens.
 pub fn bind_keys(cx: &mut App) {
@@ -285,7 +288,8 @@ impl EntityInputHandler for TextField {
         self.content =
             (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..])
                 .into();
-        self.marked_range = (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
+        self.marked_range =
+            (!new_text.is_empty()).then(|| range.start..range.start + new_text.len());
         let caret = range.start + new_text.len();
         self.selected_range = new_selected_range_utf16
             .as_ref()
@@ -489,7 +493,10 @@ impl Element for TextElement {
         if let Some(selection) = prepaint.selection.take() {
             window.paint_quad(selection)
         }
-        let line = prepaint.line.take().expect("the line is shaped in prepaint");
+        let line = prepaint
+            .line
+            .take()
+            .expect("the line is shaped in prepaint");
         line.paint(bounds.origin, window.line_height(), window, cx)
             .expect("the line fits its bounds");
 

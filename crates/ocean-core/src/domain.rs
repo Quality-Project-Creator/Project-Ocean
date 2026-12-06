@@ -7,6 +7,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::verdict::{ParsedVerdict, Verdict, SCHEMA_ERROR_ISSUE};
+
 /// Role an agent plays when working on a task.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -102,11 +104,45 @@ pub struct TaskResult {
 }
 
 /// Verdict of the verifier agent auditing a finished task.
+///
+/// `passed`, `issues` and `raw` stay for the CLI, the UI and `.ocean/tasks.json`
+/// readers written before the `VERDICT:` grammar; [`VerificationResult::new`]
+/// derives the first two from `verdict` and `gaps`. `verdict` and `gaps`
+/// default when missing, so a tasks file written by an older run still loads —
+/// as a `schema_error`, which is exactly what an unreadable verdict is.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VerificationResult {
     pub passed: bool,
     pub issues: Vec<String>,
     pub raw: String,
+    #[serde(default)]
+    pub verdict: Verdict,
+    #[serde(default)]
+    pub gaps: Vec<String>,
+}
+
+impl VerificationResult {
+    /// Build a result from the grammar outcome: `passed` is true only for a
+    /// `VERDICT: PASS`, and `issues` mirrors `gaps` so legacy readers still see
+    /// what the verifier asked for. A schema error adds an issue saying so.
+    pub fn new(verdict: Verdict, gaps: Vec<String>, raw: String) -> Self {
+        let mut issues = gaps.clone();
+        if verdict == Verdict::SchemaError {
+            issues.insert(0, SCHEMA_ERROR_ISSUE.to_string());
+        }
+        Self {
+            passed: verdict == Verdict::Pass,
+            issues,
+            raw,
+            verdict,
+            gaps,
+        }
+    }
+
+    /// Build a result from a parsed verifier reply.
+    pub fn from_parsed(parsed: ParsedVerdict) -> Self {
+        Self::new(parsed.verdict, parsed.gaps, parsed.raw)
+    }
 }
 
 /// How to launch one ACP agent: command, arguments and environment.
@@ -124,11 +160,7 @@ pub struct AgentConfig {
 
 impl AgentConfig {
     /// User-defined agent with no description, arguments or environment.
-    pub fn new(
-        id: impl Into<String>,
-        name: impl Into<String>,
-        command: impl Into<String>,
-    ) -> Self {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, command: impl Into<String>) -> Self {
         Self {
             id: id.into(),
             name: name.into(),
@@ -181,11 +213,11 @@ mod tests {
             reported_complete: true,
             probes: 2,
         });
-        task.verification = Some(VerificationResult {
-            passed: false,
-            issues: vec!["missing test for empty input".to_string()],
-            raw: "{\"passed\":false}".to_string(),
-        });
+        task.verification = Some(VerificationResult::new(
+            Verdict::Fail,
+            vec!["missing test for empty input".to_string()],
+            "VERDICT: FAIL\n- missing test for empty input".to_string(),
+        ));
         task.set_state(TaskState::Verifying);
         task
     }
@@ -241,11 +273,15 @@ mod tests {
         let mut agent = AgentConfig::new("custom", "Custom agent", "my-agent");
         agent.description = "user configured".to_string();
         agent.args = vec!["--acp".to_string()];
-        agent.env.insert("API_KEY".to_string(), "secret".to_string());
+        agent
+            .env
+            .insert("API_KEY".to_string(), "secret".to_string());
         agent.cwd = Some(PathBuf::from("/tmp/demo"));
         agent.builtin = true;
         project.agents.push(agent);
-        project.agents.push(AgentConfig::new("other", "Other", "other"));
+        project
+            .agents
+            .push(AgentConfig::new("other", "Other", "other"));
 
         let json = serde_json::to_string(&project).unwrap();
         assert_eq!(serde_json::from_str::<Project>(&json).unwrap(), project);
@@ -259,5 +295,61 @@ mod tests {
         assert!(!TaskState::Pending.is_terminal());
         assert!(!TaskState::AwaitingCompletion.is_terminal());
         assert_eq!(TaskState::default(), TaskState::Pending);
+    }
+
+    #[test]
+    fn a_verification_result_derives_passed_and_issues_from_the_verdict() {
+        let fail = VerificationResult::new(
+            Verdict::Fail,
+            vec!["missing test".to_string()],
+            "VERDICT: FAIL".to_string(),
+        );
+        assert!(!fail.passed);
+        assert_eq!(fail.issues, vec!["missing test".to_string()]);
+        assert_eq!(fail.gaps, fail.issues);
+
+        let pass = VerificationResult::new(Verdict::Pass, Vec::new(), "VERDICT: PASS".to_string());
+        assert!(pass.passed);
+        assert!(pass.issues.is_empty());
+
+        let partial = VerificationResult::new(
+            Verdict::Partial,
+            vec!["evidence is missing".to_string()],
+            "VERDICT: PARTIAL".to_string(),
+        );
+        assert!(!partial.passed, "PARTIAL is not a pass");
+
+        let schema = VerificationResult::new(
+            Verdict::SchemaError,
+            Vec::new(),
+            "looks fine to me".to_string(),
+        );
+        assert!(!schema.passed);
+        assert_eq!(schema.issues, vec![SCHEMA_ERROR_ISSUE.to_string()]);
+        assert!(schema.gaps.is_empty());
+    }
+
+    #[test]
+    fn verdicts_serialize_in_snake_case() {
+        for (verdict, name) in [
+            (Verdict::Pass, "pass"),
+            (Verdict::Fail, "fail"),
+            (Verdict::Partial, "partial"),
+            (Verdict::SchemaError, "schema_error"),
+        ] {
+            let quoted = format!("\"{name}\"");
+            assert_eq!(serde_json::to_string(&verdict).unwrap(), quoted);
+            assert_eq!(serde_json::from_str::<Verdict>(&quoted).unwrap(), verdict);
+        }
+    }
+
+    #[test]
+    fn a_verification_written_before_the_grammar_still_loads() {
+        let legacy: VerificationResult =
+            serde_json::from_str(r#"{"passed":false,"issues":["old"],"raw":"{}"}"#).unwrap();
+        assert!(!legacy.passed);
+        assert_eq!(legacy.issues, vec!["old".to_string()]);
+        assert_eq!(legacy.verdict, Verdict::SchemaError);
+        assert!(legacy.gaps.is_empty());
     }
 }

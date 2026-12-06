@@ -90,7 +90,12 @@ impl AgentForm {
             bail!("命令不能为空");
         }
         let mut env = BTreeMap::new();
-        for pair in self.env.split(',').map(str::trim).filter(|pair| !pair.is_empty()) {
+        for pair in self
+            .env
+            .split(',')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty())
+        {
             let (key, value) = pair
                 .split_once('=')
                 .with_context(|| format!("环境变量 `{pair}` 应写成 KEY=VALUE"))?;
@@ -99,7 +104,11 @@ impl AgentForm {
         let name = self.name.trim();
         Ok(AgentConfig {
             id: id.to_string(),
-            name: if name.is_empty() { id.to_string() } else { name.to_string() },
+            name: if name.is_empty() {
+                id.to_string()
+            } else {
+                name.to_string()
+            },
             description: self.description.trim().to_string(),
             command: command.to_string(),
             args: self.args.split_whitespace().map(str::to_string).collect(),
@@ -159,7 +168,9 @@ mod tests {
     fn a_blank_name_or_a_missing_root_is_reported() {
         let tmp = TempDir::new("blank");
         let mut index = ProjectIndex::default();
-        assert!(create_project_in_index(&mut index, "  ", &tmp.path().join("x"), Vec::new()).is_err());
+        assert!(
+            create_project_in_index(&mut index, "  ", &tmp.path().join("x"), Vec::new()).is_err()
+        );
         assert!(index.roots().is_empty());
     }
 
@@ -169,7 +180,10 @@ mod tests {
         let registry = registry(&tmp);
         let mut project = Project::new("Demo", tmp.path());
 
-        assert!(project_agent(&project).is_none(), "a new project runs on no agent");
+        assert!(
+            project_agent(&project).is_none(),
+            "a new project runs on no agent"
+        );
         set_project_agent(&mut project, &registry, "gemini").unwrap();
 
         let agent = project_agent(&project).expect("the chosen agent");
@@ -237,13 +251,22 @@ mod tests {
             ..AgentForm::default()
         };
 
-        let blank_id = AgentForm { id: "  ".to_string(), ..base.clone() };
+        let blank_id = AgentForm {
+            id: "  ".to_string(),
+            ..base.clone()
+        };
         assert!(blank_id.to_config().is_err());
 
-        let blank_command = AgentForm { command: String::new(), ..base.clone() };
+        let blank_command = AgentForm {
+            command: String::new(),
+            ..base.clone()
+        };
         assert!(blank_command.to_config().is_err());
 
-        let bad_env = AgentForm { env: "KEY".to_string(), ..base };
+        let bad_env = AgentForm {
+            env: "KEY".to_string(),
+            ..base
+        };
         let err = bad_env.to_config().unwrap_err();
         assert!(format!("{err:#}").contains("KEY=VALUE"), "{err:#}");
     }
