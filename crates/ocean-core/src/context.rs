@@ -152,8 +152,8 @@ fn read_optional(path: &Path) -> Result<Option<String>> {
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read {}", path.display()))?;
+    let raw =
+        fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     serde_json::from_str(&raw).with_context(|| format!("failed to parse {}", path.display()))
 }
 
@@ -222,7 +222,11 @@ mod tests {
         assert!(store.project_path().is_file());
         assert!(store.tasks_path().is_file());
         assert!(store.agents_md_path().is_file());
-        assert!(store.read_agents_md().unwrap().unwrap().contains("AGENTS.md"));
+        assert!(store
+            .read_agents_md()
+            .unwrap()
+            .unwrap()
+            .contains("AGENTS.md"));
         assert_eq!(store.load_tasks().unwrap(), Vec::<Task>::new());
     }
 
@@ -233,7 +237,9 @@ mod tests {
         store.init(&project).unwrap();
 
         fs::write(store.agents_md_path(), "hand written").unwrap();
-        store.save_tasks(&[Task::new("t", "p", Role::Coder)]).unwrap();
+        store
+            .save_tasks(&[Task::new("t", "p", Role::Coder)])
+            .unwrap();
         store.init(&project).unwrap();
 
         assert_eq!(store.read_agents_md().unwrap().unwrap(), "hand written");
@@ -274,7 +280,10 @@ mod tests {
         let task_id = Uuid::new_v4();
 
         store
-            .append_session(task_id, &serde_json::json!({"kind": "chunk", "text": "a\nb"}))
+            .append_session(
+                task_id,
+                &serde_json::json!({"kind": "chunk", "text": "a\nb"}),
+            )
             .unwrap();
         store
             .append_session(task_id, &serde_json::json!({"kind": "probe", "n": 1}))
@@ -297,12 +306,18 @@ mod tests {
     fn missing_agents_md_and_module_index_read_as_none() {
         let (tmp, store) = store("missing");
         assert!(store.read_agents_md().unwrap().is_none());
-        assert!(store.read_module_index("crates/ocean-core").unwrap().is_none());
+        assert!(store
+            .read_module_index("crates/ocean-core")
+            .unwrap()
+            .is_none());
 
         fs::create_dir_all(tmp.path().join("crates/ocean-core")).unwrap();
         fs::write(tmp.path().join("crates/ocean-core/INDEX.md"), "# index").unwrap();
         assert_eq!(
-            store.read_module_index("crates/ocean-core").unwrap().unwrap(),
+            store
+                .read_module_index("crates/ocean-core")
+                .unwrap()
+                .unwrap(),
             "# index"
         );
         assert!(store.read_module_index("").unwrap().is_none());

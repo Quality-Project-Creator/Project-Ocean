@@ -11,12 +11,14 @@
 //!    only once every dependency completed and while holding a write lease over
 //!    its declared paths.
 //! 3. A coder/docs task is complete only when the agent itself reports it
-//!    (the completion confirmation loop), and then only when an independent
-//!    verifier process agrees; a failed verdict requeues the task with the
-//!    issues attached until the retry budget runs out.
+//!    (the completion confirmation loop, then the final-reply gate), and then
+//!    only when an independent verifier process agrees; a `FAIL` / `PARTIAL`
+//!    verdict requeues the same task with the gaps attached until the retry
+//!    budget or a no-progress breaker stops it.
 //!
-//! Every state change, output chunk, lock and verdict is published on a
-//! [`tokio::sync::broadcast`] channel and mirrored into `.ocean/`.
+//! Every state change, output chunk, lock, verdict and terminal parent report
+//! is published on a [`tokio::sync::broadcast`] channel and mirrored into
+//! `.ocean/`.
 //!
 //! ```no_run
 //! # use ocean_core::{context::ProjectStore, domain::Project, registry::AgentRegistry};
@@ -47,7 +49,8 @@ use uuid::Uuid;
 
 use crate::engine::Engine;
 pub use crate::types::{
-    AgentAssignment, OrchestratorConfig, RunSnapshot, RunState, RunSummary, TaskSummary,
+    AgentAssignment, OrchestratorConfig, RunSnapshot, RunState, RunSummary, TaskReport,
+    TaskSummary, FILE_CHANGE_LIMITATIONS,
 };
 
 /// The main agent. Cheap to clone; every clone drives the same run.
@@ -126,11 +129,7 @@ impl Orchestrator {
         let engine = Arc::clone(&self.engine);
         engine.begin_run(tasks);
         let reaper = engine.spawn_reaper();
-        let mut batches: Vec<u32> = engine
-            .tasks()
-            .iter()
-            .map(|task| task.batch)
-            .collect();
+        let mut batches: Vec<u32> = engine.tasks().iter().map(|task| task.batch).collect();
         batches.sort_unstable();
         batches.dedup();
         for batch in batches {

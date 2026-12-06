@@ -166,7 +166,11 @@ impl AgentRegistry {
     /// Write only the user entries to `path`, creating parent directories.
     pub fn save_to(&self, path: &Path) -> Result<()> {
         let file = PresetsFile {
-            agents: self.user_entries().iter().map(Preset::from_config).collect(),
+            agents: self
+                .user_entries()
+                .iter()
+                .map(Preset::from_config)
+                .collect(),
         };
         let raw = toml::to_string_pretty(&file)
             .with_context(|| format!("failed to serialize agents for {}", path.display()))?;
@@ -181,7 +185,10 @@ impl AgentRegistry {
 /// `${XDG_CONFIG_HOME:-~/.config}/project-ocean/agents.toml`, or `None` when
 /// neither variable names a directory.
 pub fn default_user_config_path() -> Option<PathBuf> {
-    user_config_path(std::env::var_os("XDG_CONFIG_HOME"), std::env::var_os("HOME"))
+    user_config_path(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
 }
 
 /// The XDG rule on its own, so it can be tested without touching the
@@ -336,7 +343,10 @@ mod tests {
         let gemini = registry.get("gemini").expect("the built-in id survives");
         assert_eq!(gemini.command, "my-gemini");
         assert!(!gemini.builtin, "an override is a user entry");
-        assert_eq!(registry.all().len(), AgentRegistry::builtin().unwrap().len());
+        assert_eq!(
+            registry.all().len(),
+            AgentRegistry::builtin().unwrap().len()
+        );
         assert_eq!(registry.user_entries().len(), 1);
     }
 
@@ -420,7 +430,11 @@ mod tests {
         let raw = fs::read_to_string(&path).unwrap();
         for builtin in AgentRegistry::builtin().unwrap() {
             let id_line = format!("id = \"{}\"", builtin.id);
-            assert!(!raw.contains(&id_line), "{} must not be saved: {raw}", builtin.id);
+            assert!(
+                !raw.contains(&id_line),
+                "{} must not be saved: {raw}",
+                builtin.id
+            );
         }
 
         let reloaded = AgentRegistry::load(Some(path)).unwrap();
@@ -467,7 +481,10 @@ mod tests {
         let goose = registry.get("goose").unwrap();
         assert_eq!(goose.command, "goose-dev");
         assert!(!goose.builtin);
-        assert_eq!(registry.all().len(), AgentRegistry::builtin().unwrap().len());
+        assert_eq!(
+            registry.all().len(),
+            AgentRegistry::builtin().unwrap().len()
+        );
         assert_eq!(registry.user_entries().len(), 1);
     }
 
@@ -475,11 +492,23 @@ mod tests {
     fn the_user_config_path_follows_the_xdg_rules() {
         let xdg = |value: &str| Some(OsString::from(value));
         let expected = PathBuf::from("/cfg/project-ocean/agents.toml");
-        assert_eq!(user_config_path(xdg("/cfg"), xdg("/home/me")), Some(expected.clone()));
-        assert_eq!(user_config_path(None, xdg("/home/me")), Some(PathBuf::from("/home/me/.config/project-ocean/agents.toml")));
+        assert_eq!(
+            user_config_path(xdg("/cfg"), xdg("/home/me")),
+            Some(expected.clone())
+        );
+        assert_eq!(
+            user_config_path(None, xdg("/home/me")),
+            Some(PathBuf::from("/home/me/.config/project-ocean/agents.toml"))
+        );
         // A relative or empty XDG_CONFIG_HOME is ignored per the XDG spec.
-        assert_eq!(user_config_path(xdg("relative"), xdg("/home/me")), Some(PathBuf::from("/home/me/.config/project-ocean/agents.toml")));
-        assert_eq!(user_config_path(xdg(""), xdg("/home/me")), Some(PathBuf::from("/home/me/.config/project-ocean/agents.toml")));
+        assert_eq!(
+            user_config_path(xdg("relative"), xdg("/home/me")),
+            Some(PathBuf::from("/home/me/.config/project-ocean/agents.toml"))
+        );
+        assert_eq!(
+            user_config_path(xdg(""), xdg("/home/me")),
+            Some(PathBuf::from("/home/me/.config/project-ocean/agents.toml"))
+        );
         assert_eq!(user_config_path(None, None), None);
     }
 }

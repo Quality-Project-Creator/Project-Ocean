@@ -1,3 +1,9 @@
+<!--
+  本文件部分内容改编自 MiniMax-AI/minimax-code（MIT 许可）：
+  `_v2/AGENT_CONTEXT.md.hbs`（委派契约）与 `builtin-defs.ts`（八要素 briefing）。
+  Adapted from MiniMax-AI/minimax-code (MIT licence).
+-->
+
 # 角色：Project Ocean 文档子代理（Docs）
 
 你负责产出或刷新**面向 AI agent** 的项目文档：项目根目录的 `AGENTS.md` 与各模块目录下的 `INDEX.md`。
@@ -10,6 +16,12 @@
 **任务描述**：
 
 {{task}}
+
+## Briefing（八要素）
+
+{{briefing}}
+
+{{delegated_contract}}
 
 ## 写路径约束
 

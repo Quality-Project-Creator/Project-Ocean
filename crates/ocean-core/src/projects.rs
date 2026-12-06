@@ -67,7 +67,11 @@ impl ProjectIndex {
     /// Add a project root. Duplicates (after lexical normalisation) are ignored.
     pub fn add(&mut self, root: &Path) {
         let normalised = normalise(root);
-        if !self.roots.iter().any(|existing| normalise(existing) == normalised) {
+        if !self
+            .roots
+            .iter()
+            .any(|existing| normalise(existing) == normalised)
+        {
             self.roots.push(root.to_path_buf());
         }
     }
@@ -76,7 +80,8 @@ impl ProjectIndex {
     pub fn remove(&mut self, root: &Path) -> bool {
         let normalised = normalise(root);
         let before = self.roots.len();
-        self.roots.retain(|existing| normalise(existing) != normalised);
+        self.roots
+            .retain(|existing| normalise(existing) != normalised);
         self.roots.len() != before
     }
 
@@ -87,10 +92,10 @@ impl ProjectIndex {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
-        let raw = serde_json::to_string_pretty(self).context("failed to serialise project index")?;
+        let raw =
+            serde_json::to_string_pretty(self).context("failed to serialise project index")?;
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, raw)
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
+        std::fs::write(&tmp, raw).with_context(|| format!("failed to write {}", tmp.display()))?;
         std::fs::rename(&tmp, path)
             .with_context(|| format!("failed to replace {}", path.display()))?;
         Ok(())
@@ -169,7 +174,9 @@ mod tests {
         assert_eq!(project.name, "Demo");
         assert!(root.join(".ocean").join("project.json").is_file());
 
-        let loaded = ProjectStore::new(&root).load_project().expect("load project");
+        let loaded = ProjectStore::new(&root)
+            .load_project()
+            .expect("load project");
         assert_eq!(loaded.id, project.id);
         assert_eq!(loaded.name, "Demo");
     }
@@ -242,7 +249,10 @@ mod tests {
         let previous = std::env::var_os("XDG_CONFIG_HOME");
         std::env::set_var("XDG_CONFIG_HOME", "/tmp/ocean-xdg");
         let path = ProjectIndex::default_path().expect("default path");
-        assert_eq!(path, PathBuf::from("/tmp/ocean-xdg/project-ocean").join(INDEX_FILE));
+        assert_eq!(
+            path,
+            PathBuf::from("/tmp/ocean-xdg/project-ocean").join(INDEX_FILE)
+        );
         match previous {
             Some(value) => std::env::set_var("XDG_CONFIG_HOME", value),
             None => std::env::remove_var("XDG_CONFIG_HOME"),

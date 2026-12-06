@@ -60,7 +60,10 @@ impl Agent {
             if message["id"] == json!(id) {
                 return (notifications, message);
             }
-            assert!(message["method"].is_string(), "unexpected message {message}");
+            assert!(
+                message["method"].is_string(),
+                "unexpected message {message}"
+            );
             notifications.push(message);
         }
     }
@@ -76,15 +79,39 @@ impl Agent {
             "initialize",
             json!({"protocolVersion": 1, "clientCapabilities": {}}),
         );
-        assert_eq!(response["result"]["protocolVersion"], json!(1), "{response}");
+        assert_eq!(
+            response["result"]["protocolVersion"],
+            json!(1),
+            "{response}"
+        );
     }
 
     fn new_session(&mut self, id: u64) -> String {
-        let response = self.call(id, "session/new", json!({"cwd": "/tmp", "mcpServers": []}));
+        self.new_session_in(id, "/tmp")
+    }
+
+    fn new_session_in(&mut self, id: u64, cwd: &str) -> String {
+        let response = self.call(id, "session/new", json!({"cwd": cwd, "mcpServers": []}));
         response["result"]["sessionId"]
             .as_str()
             .unwrap_or_else(|| panic!("session/new must return a sessionId: {response}"))
             .to_string()
+    }
+
+    /// Prompts the session and returns everything the agent streamed.
+    fn prompt(&mut self, id: u64, session_id: &str, text: &str) -> String {
+        self.request(
+            id,
+            "session/prompt",
+            json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]}),
+        );
+        let (notifications, response) = self.response(id);
+        assert_eq!(
+            response["result"]["stopReason"],
+            json!("end_turn"),
+            "{response}"
+        );
+        text_of(&notifications)
     }
 }
 
@@ -108,14 +135,24 @@ fn the_handshake_and_a_prompt_work_over_stdio() {
     );
     let (notifications, response) = agent.response(3);
 
-    assert!(notifications.len() >= 2, "expected streamed updates: {notifications:?}");
+    assert!(
+        notifications.len() >= 2,
+        "expected streamed updates: {notifications:?}"
+    );
     assert!(notifications
         .iter()
         .all(|notification| notification["method"] == json!("session/update")));
-    assert_eq!(response["result"]["stopReason"], json!("end_turn"), "{response}");
+    assert_eq!(
+        response["result"]["stopReason"],
+        json!("end_turn"),
+        "{response}"
+    );
     let text = text_of(&notifications);
     assert!(
-        text.lines().last().unwrap().starts_with("OCEAN_TASK_COMPLETE"),
+        text.lines()
+            .last()
+            .unwrap()
+            .starts_with("OCEAN_TASK_COMPLETE"),
         "{text}"
     );
 }
@@ -126,14 +163,78 @@ fn the_environment_supplies_directives_when_the_prompt_has_none() {
     agent.initialize();
     let session_id = agent.new_session(2);
 
-    agent.request(
-        3,
-        "session/prompt",
-        json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "go"}]}),
-    );
-    let (notifications, _) = agent.response(3);
+    assert_eq!(agent.prompt(3, &session_id, "go"), "from the environment");
+}
 
-    assert_eq!(text_of(&notifications), "from the environment");
+#[test]
+fn a_verification_prompt_answers_with_one_verdict_line_and_its_gaps() {
+    let mut agent = Agent::spawn(None);
+    agent.initialize();
+    let session_id = agent.new_session(2);
+
+    let text = agent.prompt(
+        3,
+        &session_id,
+        "audit the brief\nVERDICT: <PASS|FAIL|PARTIAL>\nMOCK:verdict=FAIL",
+    );
+    assert_eq!(text.matches("VERDICT:").count(), 1, "{text}");
+    assert_eq!(text.lines().last().unwrap(), "VERDICT: FAIL", "{text}");
+    assert_eq!(
+        text.lines().filter(|line| line.starts_with("- ")).count(),
+        2,
+        "{text}"
+    );
+}
+
+#[test]
+fn blocked_and_role_mismatch_answers_are_single_lines() {
+    let mut agent = Agent::spawn(None);
+    agent.initialize();
+    let session_id = agent.new_session(2);
+
+    assert_eq!(
+        agent.prompt(3, &session_id, "MOCK:blocked=needs credentials"),
+        "OCEAN_TASK_BLOCKED: needs credentials"
+    );
+    assert_eq!(
+        agent.prompt(
+            4,
+            &session_id,
+            "MOCK:role_mismatch=the task asks for writes"
+        ),
+        "ROLE_MISMATCH: the task asks for writes"
+    );
+}
+
+#[test]
+fn a_final_reply_turn_writes_nothing_and_reports_no_completion() {
+    let dir = std::env::temp_dir().join(format!("ocean-mock-agent-stdio-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch directory");
+    let mut agent = Agent::spawn(None);
+    agent.initialize();
+    let session_id = agent.new_session_in(2, dir.to_str().expect("utf-8 path"));
+
+    let text = agent.prompt(
+        3,
+        &session_id,
+        "OCEAN_FINAL_REPLY: write your final reply\nMOCK:write=final.txt::nope",
+    );
+    assert!(!text.contains("OCEAN_TASK_COMPLETE"), "{text}");
+    assert!(!text.is_empty(), "{text}");
+    assert!(
+        !dir.join("final.txt").exists(),
+        "a final-reply turn wrote a file"
+    );
+
+    assert_eq!(
+        agent.prompt(
+            4,
+            &session_id,
+            "OCEAN_FINAL_REPLY: write your final reply\nMOCK:empty_final_reply",
+        ),
+        ""
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

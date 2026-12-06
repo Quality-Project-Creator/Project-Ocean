@@ -11,8 +11,15 @@ use agent_client_protocol::v1::schema::{
 use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{Agent, Client, ErrorCode, Result};
 
-use crate::directives::{COMPLETION_MARKER, FAILING_VERDICT, PASSING_VERDICT};
+use crate::directives::{
+    COMPLETION_MARKER, FAILING_VERDICT, PARTIAL_VERDICT, PASSING_VERDICT, REPEATED_REPLY,
+    SCHEMA_ERROR_REPLY,
+};
 use crate::server;
+
+/// A prompt shaped like the verifier prompt and the schema-retry instruction.
+const VERDICT_PROMPT: &str =
+    "audit the brief and reply with exactly one `VERDICT: <PASS|FAIL|PARTIAL>` line";
 
 static SCRATCH: AtomicU32 = AtomicU32::new(0);
 
@@ -106,7 +113,10 @@ async fn a_plain_prompt_streams_updates_and_ends_the_turn() -> Result<()> {
                 other => panic!("unexpected session message: {other:?}"),
             }
         };
-        assert!(updates >= 2, "expected several session/update notifications, got {updates}");
+        assert!(
+            updates >= 2,
+            "expected several session/update notifications, got {updates}"
+        );
         assert_eq!(stop_reason, StopReason::EndTurn);
 
         session.send_prompt("and again")?;
@@ -125,7 +135,11 @@ async fn complete_after_reports_completion_only_from_the_nth_prompt() -> Result<
         for prompt in 1..=4 {
             session.send_prompt("MOCK:complete_after=3")?;
             let text = session.read_to_string().await?;
-            assert_eq!(reports_completion(&text), prompt >= 3, "prompt {prompt}: {text}");
+            assert_eq!(
+                reports_completion(&text),
+                prompt >= 3,
+                "prompt {prompt}: {text}"
+            );
         }
         Ok(())
     })
@@ -162,8 +176,14 @@ async fn write_directives_create_files_in_the_session_cwd() -> Result<()> {
     })
     .await?;
 
-    assert_eq!(std::fs::read_to_string(cwd.join("out/one.txt")).unwrap(), "first");
-    assert_eq!(std::fs::read_to_string(cwd.join("two.txt")).unwrap(), "second");
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("out/one.txt")).unwrap(),
+        "first"
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("two.txt")).unwrap(),
+        "second"
+    );
     assert!(!cwd.parent().unwrap().join("escaped.txt").exists());
     let _ = std::fs::remove_dir_all(&cwd);
     Ok(())
@@ -195,13 +215,35 @@ async fn verification_answers_carry_the_scripted_verdict() -> Result<()> {
         for (prompt, expected) in [
             ("MOCK:fail_verification", FAILING_VERDICT),
             ("MOCK:pass_verification", PASSING_VERDICT),
-            // No directive: a prompt asking for a verdict passes by default.
-            ("audit the diff and reply with passed and issues", PASSING_VERDICT),
+            ("MOCK:verdict=PARTIAL", PARTIAL_VERDICT),
+            // No directive: a prompt asking for a verdict statement passes by default.
+            (VERDICT_PROMPT, PASSING_VERDICT),
         ] {
             session.send_prompt(prompt)?;
             let text = session.read_to_string().await?;
             assert_eq!(text, expected, "prompt {prompt:?}");
+            assert_eq!(text.matches("VERDICT:").count(), 1, "{text}");
+            assert!(
+                text.lines().last().unwrap().starts_with("VERDICT: "),
+                "{text}"
+            );
         }
+        // FAIL and PARTIAL list their gaps as `- ` bullets above the verdict line.
+        assert_eq!(
+            FAILING_VERDICT
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .count(),
+            2
+        );
+        assert_eq!(
+            PARTIAL_VERDICT
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .count(),
+            2
+        );
+        assert!(PASSING_VERDICT.lines().all(|line| !line.starts_with("- ")));
         Ok(())
     })
     .await
@@ -213,14 +255,51 @@ async fn fail_verification_first_fails_only_the_first_n_verdicts() -> Result<()>
         initialized(&cx).await?;
         let mut session = session(&cx, &any_cwd()).await?;
 
-        // A prompt that asks for no verdict must not spend the verdict budget.
-        session.send_prompt("do the work\nMOCK:fail_verification_first=1")?;
+        // A prompt carrying no verification directive must not spend the verdict budget.
+        session.send_prompt("do the work")?;
         assert!(reports_completion(&session.read_to_string().await?));
 
         for expected in [FAILING_VERDICT, PASSING_VERDICT] {
-            session.send_prompt("reply with passed and issues\nMOCK:fail_verification_first=1")?;
+            session.send_prompt(format!("{VERDICT_PROMPT}\nMOCK:fail_verification_first=1"))?;
             assert_eq!(session.read_to_string().await?, expected);
         }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn schema_error_first_answers_without_a_verdict_line_once() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+        let prompt = format!("{VERDICT_PROMPT}\nMOCK:schema_error_first=1");
+
+        session.send_prompt(&prompt)?;
+        let text = session.read_to_string().await?;
+        assert_eq!(text, SCHEMA_ERROR_REPLY);
+        assert!(!text.contains("VERDICT"), "{text}");
+
+        session.send_prompt(&prompt)?;
+        assert_eq!(session.read_to_string().await?, PASSING_VERDICT);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn only_the_schema_instruction_makes_a_prompt_a_verification_request() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+
+        // Mentions the verifier, `passed` and `issues`, but asks for no verdict.
+        session.send_prompt("a verifier will audit whether this passed and list its issues")?;
+        let text = session.read_to_string().await?;
+        assert!(reports_completion(&text), "{text}");
+
+        session.send_prompt(VERDICT_PROMPT)?;
+        assert_eq!(session.read_to_string().await?, PASSING_VERDICT);
         Ok(())
     })
     .await
@@ -231,9 +310,124 @@ async fn a_coder_prompt_is_not_mistaken_for_a_verification_request() -> Result<(
     with_agent(async |cx| {
         initialized(&cx).await?;
         let mut session = session(&cx, &any_cwd()).await?;
-        session.send_prompt("你的改动随后会被一个独立的 verifier 代理审计，请按可被审计的方式工作。")?;
+        session.send_prompt(
+            "你的改动随后会被一个独立的 verifier 代理审计，请按可被审计的方式工作。",
+        )?;
         let text = session.read_to_string().await?;
         assert!(reports_completion(&text), "{text}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_final_reply_turn_reports_no_completion_and_writes_nothing() -> Result<()> {
+    let cwd = scratch_dir("final-reply");
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &cwd).await?;
+        session.send_prompt("MOCK:complete_after=3")?;
+        assert!(!reports_completion(&session.read_to_string().await?));
+
+        session
+            .send_prompt("OCEAN_FINAL_REPLY: write your final reply\nMOCK:write=final.txt::nope")?;
+        let text = session.read_to_string().await?;
+        assert!(!reports_completion(&text), "{text}");
+        assert!(!text.contains(COMPLETION_MARKER), "{text}");
+        assert!(!text.is_empty(), "{text}");
+        assert!(
+            !cwd.join("final.txt").exists(),
+            "a final-reply turn must not write files"
+        );
+
+        // The prompt counter did not move, so this is still the second prompt.
+        session.send_prompt("MOCK:complete_after=3")?;
+        let text = session.read_to_string().await?;
+        assert!(!reports_completion(&text), "{text}");
+        assert!(text.contains("prompt 2"), "{text}");
+        Ok(())
+    })
+    .await?;
+    let _ = std::fs::remove_dir_all(&cwd);
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_final_reply_empties_only_the_scripted_final_turns() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+
+        for expected_empty in [true, false] {
+            session.send_prompt(
+                "OCEAN_FINAL_REPLY: write your final reply\nMOCK:empty_final_reply_first=1",
+            )?;
+            let text = session.read_to_string().await?;
+            assert_eq!(text.is_empty(), expected_empty, "{text}");
+        }
+
+        session.send_prompt("OCEAN_FINAL_REPLY: write your final reply\nMOCK:empty_final_reply")?;
+        assert_eq!(session.read_to_string().await?, "");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn blocked_and_role_mismatch_answer_with_a_single_line() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+        for (prompt, expected) in [
+            (
+                "MOCK:blocked=needs credentials",
+                "OCEAN_TASK_BLOCKED: needs credentials",
+            ),
+            (
+                "MOCK:role_mismatch=the task asks for writes",
+                "ROLE_MISMATCH: the task asks for writes",
+            ),
+        ] {
+            session.send_prompt(prompt)?;
+            let text = session.read_to_string().await?;
+            assert_eq!(text, expected, "prompt {prompt:?}");
+            assert!(!text.contains(COMPLETION_MARKER), "{text}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn blocked_first_reports_blocked_only_on_the_first_n_prompts() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+        for prompt in 1..=3 {
+            session.send_prompt("MOCK:blocked=needs credentials MOCK:blocked_first=2")?;
+            let text = session.read_to_string().await?;
+            assert_eq!(
+                text.starts_with("OCEAN_TASK_BLOCKED: needs credentials"),
+                prompt <= 2,
+                "prompt {prompt}: {text}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn repeat_reply_always_answers_the_same_text() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+        for prompt in 1..=3 {
+            session.send_prompt("MOCK:repeat_reply")?;
+            let text = session.read_to_string().await?;
+            assert_eq!(text, REPEATED_REPLY, "prompt {prompt}");
+            assert!(!reports_completion(&text), "{text}");
+        }
         Ok(())
     })
     .await
@@ -274,11 +468,9 @@ async fn cancel_ends_the_in_flight_prompt() -> Result<()> {
         cx.send_notification(CancelNotification::new(session.session_id().clone()))?;
 
         let started = Instant::now();
-        let stop_reason = loop {
-            match session.read_update().await? {
-                SessionMessage::PromptResponse(response) => break response?.stop_reason,
-                other => panic!("a cancelled turn streams nothing: {other:?}"),
-            }
+        let stop_reason = match session.read_update().await? {
+            SessionMessage::PromptResponse(response) => response?.stop_reason,
+            other => panic!("a cancelled turn streams nothing: {other:?}"),
         };
         assert_eq!(stop_reason, StopReason::Cancelled);
         assert!(

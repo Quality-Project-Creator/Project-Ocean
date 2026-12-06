@@ -160,10 +160,7 @@ async fn forward(
             }
             Err(RecvError::Closed) => break,
         };
-        let _ = messages.send(Message {
-            project_id,
-            update,
-        });
+        let _ = messages.send(Message { project_id, update });
         let _ = messages.send(Message {
             project_id,
             update: Update::Snapshot(orchestrator.snapshot()),

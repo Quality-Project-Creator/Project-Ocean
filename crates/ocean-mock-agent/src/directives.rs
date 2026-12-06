@@ -1,18 +1,87 @@
 //! Scripted behaviour: the directives a prompt may carry and the answer they
 //! produce.
+//!
+//! Precedence, highest first: `echo` > role mismatch > blocked > verification
+//! verdict > final-reply turn > completion report (`repeat_reply` replaces the
+//! completion report).
 
 /// Project Ocean's completion marker. The orchestrator only honours it when it
 /// starts the last non-blank line of the agent's message.
 pub const COMPLETION_MARKER: &str = "OCEAN_TASK_COMPLETE";
 
-/// Verdict answering a verification request that passes.
-pub const PASSING_VERDICT: &str = r#"{"passed": true, "issues": []}"#;
+/// Prefix of a blocked report, `OCEAN_TASK_BLOCKED: <blocker>`.
+pub const BLOCKED_PREFIX: &str = "OCEAN_TASK_BLOCKED:";
 
-/// Verdict answering a verification request that fails.
-pub const FAILING_VERDICT: &str =
-    r#"{"passed": false, "issues": ["mock agent: verification was scripted to fail"]}"#;
+/// Prefix of a role-mismatch report, `ROLE_MISMATCH: <reason>`.
+pub const ROLE_MISMATCH_PREFIX: &str = "ROLE_MISMATCH:";
+
+/// Marker the orchestrator's final-reply instruction carries.
+pub const FINAL_REPLY_MARKER: &str = "OCEAN_FINAL_REPLY";
+
+/// The exact schema instruction the verifier prompt and the schema-retry
+/// instruction carry. Its presence — not the words around it — is what makes a
+/// prompt a verification request: the coder prompt legitimately talks about
+/// verification.
+pub const VERDICT_SCHEMA: &str = "VERDICT: <PASS|FAIL|PARTIAL>";
+
+/// A verification answer that passes: the reason, then the one verdict line.
+pub const PASSING_VERDICT: &str =
+    "mock agent: audited the brief and found no blocking gap\nVERDICT: PASS";
+
+/// A verification answer that fails: the reason, the `- ` gaps, then the one
+/// verdict line. The gaps are fixed so a fingerprint breaker sees them repeat.
+pub const FAILING_VERDICT: &str = "mock agent: audited the brief and found these gaps
+- mock agent: scripted gap one
+- mock agent: scripted gap two
+VERDICT: FAIL";
+
+/// A verification answer that is only partially complete, shaped like a failure.
+pub const PARTIAL_VERDICT: &str = "mock agent: audited the brief and found these gaps
+- mock agent: scripted gap one
+- mock agent: scripted gap two
+VERDICT: PARTIAL";
+
+/// A verification answer with no verdict line at all, so the host must call it
+/// a schema error. Deliberately avoids the word `verdict` and every uppercase
+/// verdict token.
+pub const SCHEMA_ERROR_REPLY: &str = "mock agent: I read the brief and have impressions, but this answer deliberately omits the statement the host asked for.";
+
+/// The fixed progress text `MOCK:repeat_reply` answers every turn with.
+pub const REPEATED_REPLY: &str = "mock agent: still working on the task";
+
+/// Blocker reported when `MOCK:blocked_first=N` is scripted without a text.
+const DEFAULT_BLOCKER: &str = "mock agent: scripted blocker";
 
 const PREFIX: &str = "MOCK:";
+
+/// The verdict a verification answer reports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Pass,
+    Fail,
+    Partial,
+}
+
+impl Verdict {
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_uppercase().as_str() {
+            "PASS" => Some(Self::Pass),
+            "FAIL" => Some(Self::Fail),
+            "PARTIAL" => Some(Self::Partial),
+            _ => None,
+        }
+    }
+
+    /// The whole answer: reason, `- ` gaps when the verdict is not a pass, then
+    /// the single verdict line.
+    fn answer(self) -> &'static str {
+        match self {
+            Self::Pass => PASSING_VERDICT,
+            Self::Fail => FAILING_VERDICT,
+            Self::Partial => PARTIAL_VERDICT,
+        }
+    }
+}
 
 /// Directives found in a prompt, or in `OCEAN_MOCK_DIRECTIVES`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -34,6 +103,24 @@ pub struct Directives {
     pub fail_verification_first: Option<u32>,
     /// Answer with exactly this text.
     pub echo: Option<String>,
+    /// Answer a verification request with this verdict, whatever the other
+    /// verification directives say.
+    pub verdict: Option<Verdict>,
+    /// Answer the first N verification prompts this process sees with
+    /// [`SCHEMA_ERROR_REPLY`] instead of a verdict line.
+    pub schema_error_first: Option<u32>,
+    /// Report this blocker instead of working on the task.
+    pub blocked: Option<String>,
+    /// Report blocked only on the first N prompts of the session.
+    pub blocked_first: Option<u32>,
+    /// Answer with `ROLE_MISMATCH: <reason>`.
+    pub role_mismatch: Option<String>,
+    /// Answer every turn with the same progress text and never report completion.
+    pub repeat_reply: bool,
+    /// Answer final-reply turns with an empty message.
+    pub empty_final_reply: bool,
+    /// Answer only the first N final-reply turns with an empty message.
+    pub empty_final_reply_first: Option<u32>,
 }
 
 impl Directives {
@@ -64,16 +151,8 @@ impl Directives {
             None => (body, None),
         };
         match key {
-            "complete_after" => {
-                if let Some(n) = value.and_then(|value| value.trim().parse().ok()) {
-                    self.complete_after = Some(n);
-                }
-            }
-            "delay_ms" => {
-                if let Some(ms) = value.and_then(|value| value.trim().parse().ok()) {
-                    self.delay_ms = Some(ms);
-                }
-            }
+            "complete_after" => set_number(&mut self.complete_after, value),
+            "delay_ms" => set_number(&mut self.delay_ms, value),
             "never_complete" => self.never_complete = true,
             "write" => {
                 if let Some((path, content)) = value.and_then(|value| value.split_once("::")) {
@@ -85,12 +164,20 @@ impl Directives {
             }
             "fail_verification" => self.fail_verification = true,
             "pass_verification" => self.pass_verification = true,
-            "fail_verification_first" => {
-                if let Some(n) = value.and_then(|value| value.trim().parse().ok()) {
-                    self.fail_verification_first = Some(n);
+            "fail_verification_first" => set_number(&mut self.fail_verification_first, value),
+            "echo" => self.echo = value.map(str::to_string),
+            "verdict" => {
+                if let Some(verdict) = value.and_then(Verdict::parse) {
+                    self.verdict = Some(verdict);
                 }
             }
-            "echo" => self.echo = value.map(str::to_string),
+            "schema_error_first" => set_number(&mut self.schema_error_first, value),
+            "blocked" => set_text(&mut self.blocked, value),
+            "blocked_first" => set_number(&mut self.blocked_first, value),
+            "role_mismatch" => set_text(&mut self.role_mismatch, value),
+            "repeat_reply" => self.repeat_reply = true,
+            "empty_final_reply" => self.empty_final_reply = true,
+            "empty_final_reply_first" => set_number(&mut self.empty_final_reply_first, value),
             _ => {}
         }
     }
@@ -105,30 +192,151 @@ impl Directives {
             && !self.pass_verification
             && self.fail_verification_first.is_none()
             && self.echo.is_none()
+            && self.verdict.is_none()
+            && self.schema_error_first.is_none()
+            && self.blocked.is_none()
+            && self.blocked_first.is_none()
+            && self.role_mismatch.is_none()
+            && !self.repeat_reply
+            && !self.empty_final_reply
+            && self.empty_final_reply_first.is_none()
     }
 }
 
-/// The text a prompt turn answers with.
+/// Stores a parsed number; an unparsable value leaves the directive unset.
+fn set_number<T: std::str::FromStr>(slot: &mut Option<T>, value: Option<&str>) {
+    if let Some(number) = value.and_then(|value| value.trim().parse().ok()) {
+        *slot = Some(number);
+    }
+}
+
+/// Stores a non-empty text value; `MOCK:blocked` without text is not a directive.
+fn set_text(slot: &mut Option<String>, value: Option<&str>) {
+    if let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) {
+        *slot = Some(text.to_string());
+    }
+}
+
+/// Everything a prompt turn does, decided from the directives and the prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Turn {
+    /// Sleep this long before answering.
+    pub delay_ms: Option<u64>,
+    /// Files to write before answering, as `(path relative to the session cwd, content)`.
+    pub writes: Vec<(String, String)>,
+    /// The text to stream back, one `session/update` per line.
+    pub text: String,
+}
+
+/// What a prompt turn answers and writes.
 ///
-/// `index` is the 1-based position of the prompt in its session, `prompt` is
-/// the text the client sent — only the verification heuristic reads it — and
-/// `verdicts` is how many verification prompts this process already answered.
-pub fn reply(directives: &Directives, prompt: &str, index: u32, verdicts: u32) -> String {
-    if let Some(echo) = &directives.echo {
-        return echo.clone();
-    }
-    if answers_a_verdict(directives, prompt) {
-        let fail = directives.fail_verification
-            || directives
-                .fail_verification_first
-                .is_some_and(|n| verdicts < n);
-        return if fail {
-            FAILING_VERDICT
+/// `index` is the 1-based position of the prompt in its session (a final-reply
+/// turn does not advance it), `prompt` is the text the client sent — only the
+/// verification and final-reply rules read it — `verdicts` is how many
+/// verification prompts this process already answered and `finals` how many
+/// final-reply turns this session already answered.
+pub fn turn(directives: &Directives, prompt: &str, index: u32, verdicts: u32, finals: u32) -> Turn {
+    let final_reply = is_final_reply(prompt);
+    let text = if let Some(echo) = &directives.echo {
+        echo.clone()
+    } else if let Some(reason) = &directives.role_mismatch {
+        format!("{ROLE_MISMATCH_PREFIX} {reason}")
+    } else if let Some(blocker) = blocker(directives, index) {
+        format!("{BLOCKED_PREFIX} {blocker}")
+    } else if answers_a_verdict(directives, prompt, index) {
+        verdict_answer(directives, verdicts)
+    } else if final_reply {
+        final_summary(directives, index, finals)
+    } else if directives.repeat_reply {
+        REPEATED_REPLY.to_string()
+    } else {
+        completion_report(directives, index)
+    };
+    Turn {
+        delay_ms: directives.delay_ms,
+        // The final-reply gate forbids tool use, so it forbids scripted writes too.
+        writes: if final_reply {
+            Vec::new()
         } else {
-            PASSING_VERDICT
-        }
-        .to_string();
+            directives.writes.clone()
+        },
+        text,
     }
+}
+
+/// Whether this turn answers with a verdict rather than a completion report.
+pub fn answers_a_verdict(directives: &Directives, prompt: &str, index: u32) -> bool {
+    directives.echo.is_none()
+        && directives.role_mismatch.is_none()
+        && blocker(directives, index).is_none()
+        && (directives.verdict.is_some()
+            || directives.fail_verification
+            || directives.pass_verification
+            || directives.fail_verification_first.is_some()
+            || directives.schema_error_first.is_some()
+            || asks_for_a_verdict(prompt))
+}
+
+/// Whether the prompt is the orchestrator's final-reply instruction.
+pub fn is_final_reply(prompt: &str) -> bool {
+    prompt.contains(FINAL_REPLY_MARKER)
+}
+
+/// A prompt asks for a verdict when it carries the exact schema instruction.
+///
+/// Keyword matching on `verify`/`audit`/`passed`/`issues` would misfire:
+/// Project Ocean's coder prompt mentions the verifier and the audit without
+/// asking for a verdict.
+fn asks_for_a_verdict(prompt: &str) -> bool {
+    prompt.contains(VERDICT_SCHEMA)
+}
+
+/// The blocker this turn reports, if any.
+fn blocker(directives: &Directives, index: u32) -> Option<String> {
+    let text = match (&directives.blocked, directives.blocked_first) {
+        (Some(text), _) => text.clone(),
+        (None, Some(_)) => DEFAULT_BLOCKER.to_string(),
+        (None, None) => return None,
+    };
+    if directives.blocked_first.is_some_and(|n| index > n) {
+        return None;
+    }
+    Some(text)
+}
+
+fn verdict_answer(directives: &Directives, verdicts: u32) -> String {
+    if directives.schema_error_first.is_some_and(|n| verdicts < n) {
+        return SCHEMA_ERROR_REPLY.to_string();
+    }
+    directives
+        .verdict
+        .unwrap_or_else(|| {
+            let fail = directives.fail_verification
+                || directives
+                    .fail_verification_first
+                    .is_some_and(|n| verdicts < n);
+            if fail {
+                Verdict::Fail
+            } else {
+                Verdict::Pass
+            }
+        })
+        .answer()
+        .to_string()
+}
+
+fn final_summary(directives: &Directives, index: u32, finals: u32) -> String {
+    let empty = directives.empty_final_reply
+        || directives
+            .empty_final_reply_first
+            .is_some_and(|n| finals <= n);
+    if empty {
+        return String::new();
+    }
+    format!("mock agent: final summary of the work done in {index} prompt(s) of this session")
+}
+
+fn completion_report(directives: &Directives, index: u32) -> String {
     let complete =
         !directives.never_complete && directives.complete_after.is_none_or(|n| index >= n);
     if complete {
@@ -140,53 +348,97 @@ pub fn reply(directives: &Directives, prompt: &str, index: u32, verdicts: u32) -
     }
 }
 
-/// Whether this turn answers with a verdict rather than a completion report.
-pub fn answers_a_verdict(directives: &Directives, prompt: &str) -> bool {
-    directives.echo.is_none()
-        && (directives.fail_verification
-            || directives.pass_verification
-            || asks_for_a_verdict(prompt))
-}
-
-/// A prompt asks for a verdict when it names both keys of the verdict JSON.
-///
-/// Keyword matching on `verify`/`audit` would misfire: Project Ocean's coder
-/// prompt mentions the verifier and the audit without asking for a verdict.
-fn asks_for_a_verdict(prompt: &str) -> bool {
-    let lower = prompt.to_lowercase();
-    lower.contains("passed") && lower.contains("issues")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt shaped like the verifier prompt and the schema-retry instruction.
+    const VERDICT_PROMPT: &str =
+        "audit the brief and reply with exactly one `VERDICT: <PASS|FAIL|PARTIAL>` line";
+    const FINAL_PROMPT: &str = "OCEAN_FINAL_REPLY: write your final reply, no tool calls";
 
     #[test]
     fn several_directives_on_one_line_are_parsed() {
         let directives = Directives::parse("go MOCK:delay_ms=5 MOCK:write=a.txt::x y MOCK:echo=hi");
         assert_eq!(directives.delay_ms, Some(5));
-        assert_eq!(directives.writes, vec![("a.txt".to_string(), "x y".to_string())]);
+        assert_eq!(
+            directives.writes,
+            vec![("a.txt".to_string(), "x y".to_string())]
+        );
         assert_eq!(directives.echo.as_deref(), Some("hi"));
     }
 
     #[test]
     fn unknown_and_unparsable_directives_are_ignored() {
-        let directives = Directives::parse("MOCK:wat MOCK:complete_after=soon MOCK:write=broken");
+        let directives = Directives::parse(
+            "MOCK:wat MOCK:complete_after=soon MOCK:write=broken MOCK:verdict=MAYBE MOCK:blocked= MOCK:role_mismatch=",
+        );
         assert!(directives.is_empty());
     }
 
     #[test]
     fn completion_is_reported_from_the_nth_prompt_onwards() {
         let directives = Directives::parse("MOCK:complete_after=2");
-        assert!(!reply(&directives, "task", 1, 0).contains(COMPLETION_MARKER));
-        assert!(reply(&directives, "task", 2, 0).lines().last().unwrap().starts_with(COMPLETION_MARKER));
-        assert!(reply(&directives, "task", 3, 0).contains(COMPLETION_MARKER));
+        assert!(!turn(&directives, "task", 1, 0, 0)
+            .text
+            .contains(COMPLETION_MARKER));
+        assert!(turn(&directives, "task", 2, 0, 0)
+            .text
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with(COMPLETION_MARKER));
+        assert!(turn(&directives, "task", 3, 0, 0)
+            .text
+            .contains(COMPLETION_MARKER));
     }
 
     #[test]
     fn a_prompt_without_directives_reports_completion() {
-        let text = reply(&Directives::default(), "task", 1, 0);
+        let text = turn(&Directives::default(), "task", 1, 0, 0).text;
         assert!(text.lines().last().unwrap().starts_with(COMPLETION_MARKER));
+    }
+
+    #[test]
+    fn only_the_schema_instruction_makes_a_prompt_a_verification_request() {
+        let directives = Directives::default();
+        // The coder prompt talks about verification without asking for a verdict.
+        assert!(!answers_a_verdict(
+            &directives,
+            "a verifier will audit whether this passed and list its issues",
+            1
+        ));
+        assert!(!answers_a_verdict(&directives, "do the work", 1));
+        assert!(answers_a_verdict(&directives, VERDICT_PROMPT, 1));
+    }
+
+    #[test]
+    fn a_verification_answer_carries_exactly_one_verdict_line() {
+        for (directives, expected) in [
+            (Directives::parse("MOCK:pass_verification"), PASSING_VERDICT),
+            (Directives::parse("MOCK:fail_verification"), FAILING_VERDICT),
+            (Directives::parse("MOCK:verdict=PARTIAL"), PARTIAL_VERDICT),
+            (Directives::default(), PASSING_VERDICT),
+        ] {
+            let text = turn(&directives, VERDICT_PROMPT, 1, 0, 0).text;
+            assert_eq!(text, expected);
+            assert_eq!(text.matches("VERDICT:").count(), 1, "{text}");
+            let verdict_line = text.lines().last().unwrap();
+            assert!(verdict_line.starts_with("VERDICT: "), "{text}");
+            // Gaps go above the verdict line; a pass carries none.
+            let gaps = text.lines().filter(|line| line.starts_with("- ")).count();
+            let expected_gaps = if expected == PASSING_VERDICT { 0 } else { 2 };
+            assert_eq!(gaps, expected_gaps, "{text}");
+        }
+    }
+
+    #[test]
+    fn verdict_directive_overrides_the_other_verification_directives() {
+        let directives = Directives::parse("MOCK:fail_verification MOCK:verdict=PASS");
+        assert_eq!(
+            turn(&directives, VERDICT_PROMPT, 1, 9, 0).text,
+            PASSING_VERDICT
+        );
     }
 
     #[test]
@@ -194,13 +446,125 @@ mod tests {
         let directives = Directives::parse("MOCK:fail_verification_first=2");
         assert_eq!(directives.fail_verification_first, Some(2));
         assert!(!directives.is_empty());
-        let verdict = "reply with passed and issues";
-        assert_eq!(reply(&directives, verdict, 1, 0), FAILING_VERDICT);
-        assert_eq!(reply(&directives, verdict, 2, 1), FAILING_VERDICT);
-        assert_eq!(reply(&directives, verdict, 3, 2), PASSING_VERDICT);
-        // A prompt that asks for no verdict stays a completion report.
-        assert!(reply(&directives, "do the work", 1, 0).contains(COMPLETION_MARKER));
+        assert_eq!(
+            turn(&directives, VERDICT_PROMPT, 1, 0, 0).text,
+            FAILING_VERDICT
+        );
+        assert_eq!(
+            turn(&directives, VERDICT_PROMPT, 2, 1, 0).text,
+            FAILING_VERDICT
+        );
+        assert_eq!(
+            turn(&directives, VERDICT_PROMPT, 3, 2, 0).text,
+            PASSING_VERDICT
+        );
+        // An explicit verification directive makes any prompt a verification request.
+        assert_eq!(
+            turn(&directives, "do the work", 1, 0, 0).text,
+            FAILING_VERDICT
+        );
         // An explicit `fail_verification` still wins.
         let always = Directives::parse("MOCK:fail_verification MOCK:fail_verification_first=0");
-        assert_eq!(reply(&always, verdict, 1, 9), FAILING_VERDICT);
-    }}
+        assert_eq!(turn(&always, VERDICT_PROMPT, 1, 9, 0).text, FAILING_VERDICT);
+    }
+
+    #[test]
+    fn schema_error_first_answers_without_a_verdict_line() {
+        let directives = Directives::parse("MOCK:schema_error_first=1");
+        let first = turn(&directives, VERDICT_PROMPT, 1, 0, 0).text;
+        assert_eq!(first, SCHEMA_ERROR_REPLY);
+        assert!(!first.contains("VERDICT"), "{first}");
+        let second = turn(&directives, VERDICT_PROMPT, 2, 1, 0).text;
+        assert_eq!(second, PASSING_VERDICT);
+    }
+
+    #[test]
+    fn a_final_reply_turn_reports_no_completion_and_writes_nothing() {
+        let directives = Directives::parse("MOCK:complete_after=3 MOCK:write=a.txt::x");
+        assert!(!turn(&directives, "do the work", 1, 0, 0)
+            .text
+            .contains(COMPLETION_MARKER));
+        let last = turn(&directives, FINAL_PROMPT, 1, 0, 1);
+        assert!(!last.text.contains(COMPLETION_MARKER), "{}", last.text);
+        assert!(last.writes.is_empty());
+        assert!(!last.text.is_empty());
+        // The counter did not move, so prompt 2 still does not report completion.
+        assert!(!turn(&directives, "do the work", 2, 0, 1)
+            .text
+            .contains(COMPLETION_MARKER));
+    }
+
+    #[test]
+    fn empty_final_reply_directives_empty_only_the_scripted_turns() {
+        let always = Directives::parse("MOCK:empty_final_reply");
+        assert_eq!(turn(&always, FINAL_PROMPT, 1, 0, 1).text, "");
+        let first = Directives::parse("MOCK:empty_final_reply_first=1");
+        assert_eq!(turn(&first, FINAL_PROMPT, 1, 0, 1).text, "");
+        assert!(!turn(&first, FINAL_PROMPT, 1, 0, 2).text.is_empty());
+    }
+
+    #[test]
+    fn blocked_and_role_mismatch_answer_with_one_line() {
+        let blocked = Directives::parse("MOCK:blocked=needs credentials");
+        let text = turn(&blocked, "do the work", 1, 0, 0).text;
+        assert_eq!(text, "OCEAN_TASK_BLOCKED: needs credentials");
+        assert!(!text.contains(COMPLETION_MARKER));
+
+        let mismatch = Directives::parse("MOCK:role_mismatch=the task asks for writes");
+        let text = turn(&mismatch, VERDICT_PROMPT, 1, 0, 0).text;
+        assert_eq!(text, "ROLE_MISMATCH: the task asks for writes");
+    }
+
+    #[test]
+    fn blocked_first_reports_blocked_only_on_the_first_n_prompts() {
+        let directives = Directives::parse("MOCK:blocked=needs credentials MOCK:blocked_first=2");
+        assert_eq!(
+            turn(&directives, "do the work", 2, 0, 0).text,
+            "OCEAN_TASK_BLOCKED: needs credentials"
+        );
+        assert!(turn(&directives, "do the work", 3, 0, 0)
+            .text
+            .contains(COMPLETION_MARKER));
+        // Scripted without a text, it still reports a blocker.
+        let bare = Directives::parse("MOCK:blocked_first=1");
+        assert!(turn(&bare, "do the work", 1, 0, 0)
+            .text
+            .starts_with(BLOCKED_PREFIX));
+    }
+
+    #[test]
+    fn repeat_reply_always_answers_the_same_text_without_completion() {
+        let directives = Directives::parse("MOCK:repeat_reply");
+        for index in 1..=3 {
+            let text = turn(&directives, "do the work", index, 0, 0).text;
+            assert_eq!(text, REPEATED_REPLY);
+            assert!(!text.contains(COMPLETION_MARKER));
+        }
+    }
+
+    #[test]
+    fn echo_wins_over_every_other_directive() {
+        let directives = Directives::parse(
+            "MOCK:echo=scripted MOCK:role_mismatch=nope MOCK:blocked=nope MOCK:verdict=FAIL",
+        );
+        assert_eq!(turn(&directives, VERDICT_PROMPT, 1, 0, 0).text, "scripted");
+        assert!(!answers_a_verdict(&directives, VERDICT_PROMPT, 1));
+    }
+
+    #[test]
+    fn role_mismatch_beats_blocked_and_blocked_beats_a_verdict() {
+        let both = Directives::parse("MOCK:role_mismatch=wrong role MOCK:blocked=nope");
+        assert_eq!(
+            turn(&both, "do the work", 1, 0, 0).text,
+            "ROLE_MISMATCH: wrong role"
+        );
+        let blocked = Directives::parse("MOCK:blocked=nope MOCK:verdict=FAIL");
+        assert_eq!(
+            turn(&blocked, VERDICT_PROMPT, 1, 0, 0).text,
+            "OCEAN_TASK_BLOCKED: nope"
+        );
+        // A verdict still beats the final-reply turn.
+        let verdict = Directives::parse("MOCK:verdict=FAIL");
+        assert_eq!(turn(&verdict, FINAL_PROMPT, 1, 0, 1).text, FAILING_VERDICT);
+    }
+}

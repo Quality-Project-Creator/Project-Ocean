@@ -3,19 +3,20 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui::{
-    div, px, rgb, Context, Div, Entity, FontWeight, MouseButton, Window,
-    prelude::*,
-};
+use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseButton, Window};
 use ocean_core::context::ProjectStore;
 use ocean_core::domain::{Project, Task, TaskState};
 use ocean_core::projects::ProjectIndex;
 use ocean_core::registry::AgentRegistry;
+use ocean_core::verdict::Verdict;
 use uuid::Uuid;
 
 use crate::bridge::{Bridge, Message, Update};
 use crate::forms::{create_project_in_index, project_agent, set_project_agent, AgentForm};
-use crate::state::{role_label, run_label, state_label, Board, OUTPUT_TAIL};
+use crate::state::{
+    report_lines, report_reason, role_label, run_label, state_label, verdict_text, Board,
+    OUTPUT_TAIL,
+};
 use crate::text_field::TextField;
 
 const BG: u32 = 0x14161a;
@@ -272,7 +273,11 @@ impl OceanApp {
                 self.status = Some(format!(
                     "运行结束：{done}/{} 个任务完成{}",
                     summary.tasks.len(),
-                    if summary.cancelled { "（已取消）" } else { "" }
+                    if summary.cancelled {
+                        "（已取消）"
+                    } else {
+                        ""
+                    }
                 ));
             }
             Update::Failed(reason) => self.status = Some(reason),
@@ -322,7 +327,12 @@ impl OceanApp {
             .p_3()
             .border_r_1()
             .border_color(rgb(BORDER))
-            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("项目"))
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("项目"),
+            )
             .child(projects)
             .child(
                 div()
@@ -447,28 +457,40 @@ impl OceanApp {
                             .child(task.title.clone()),
                     )
                     .child(badge(state_label(task.state), state_color(task.state)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(format!(
-                                "批次 {} · 尝试 {}/{}",
-                                task.batch, task.attempts, task.max_attempts
-                            )),
-                    ),
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "批次 {} · 尝试 {}/{}",
+                        task.batch, task.attempts, task.max_attempts
+                    ))),
             );
 
-        if let Some(verdict) = self.board.verdict(task.id) {
+        if let Some(verification) = task.verification.as_ref() {
             card = card.child(
                 div()
                     .text_xs()
-                    .text_color(rgb(if verdict.passed { OK } else { BAD }))
-                    .child(if verdict.passed {
-                        "验证通过".to_string()
-                    } else {
-                        format!("验证未通过：{}", verdict.issues.join("；"))
-                    }),
+                    .text_color(rgb(verdict_color(verification.verdict)))
+                    .child(verdict_text(verification)),
             );
+        }
+        let report = self.board.report(task.id);
+        if let Some(reason) = report.and_then(report_reason) {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(WARN))
+                    .truncate()
+                    .child(format!("终止原因：{reason}")),
+            );
+        }
+        if let Some(report) = report {
+            for line in report_lines(report) {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .truncate()
+                        .child(line.to_string()),
+                );
+            }
         }
         if let Some(log) = self.board.output(task.id) {
             for line in log.tail(OUTPUT_TAIL) {
@@ -487,7 +509,12 @@ impl OceanApp {
     fn lease_list(&self) -> Div {
         let mut list = div().flex().flex_col().gap_1();
         if self.board.leases.is_empty() {
-            list = list.child(div().text_xs().text_color(rgb(MUTED)).child("当前没有文件锁"));
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("当前没有文件锁"),
+            );
         }
         for lease in &self.board.leases {
             let paths = lease
@@ -496,11 +523,10 @@ impl OceanApp {
                 .map(|path| path.display().to_string())
                 .collect::<Vec<_>>()
                 .join("、");
-            list = list.child(
-                div()
-                    .text_xs()
-                    .child(format!("{} ← {paths}", self.board.task_title(lease.task_id))),
-            );
+            list = list.child(div().text_xs().child(format!(
+                "{} ← {paths}",
+                self.board.task_title(lease.task_id)
+            )));
         }
         section("文件锁", list)
     }
@@ -544,9 +570,7 @@ impl OceanApp {
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |app, _event, _window, cx| {
-                                app.use_agent(&use_id, cx)
-                            }),
+                            cx.listener(move |app, _event, _window, cx| app.use_agent(&use_id, cx)),
                         )
                         .child(div().truncate().child(agent.name.clone()))
                         .child(
@@ -597,7 +621,12 @@ impl OceanApp {
                             .flex_col()
                             .gap_3()
                             .p_3()
-                            .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("代理"))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("代理"),
+                            )
                             .child(
                                 div()
                                     .text_xs()
@@ -627,9 +656,11 @@ impl OceanApp {
                                             .flex()
                                             .flex_row()
                                             .gap_2()
-                                            .child(button("保存代理", cx, |app, _window, cx| {
-                                                app.save_agent(cx)
-                                            }))
+                                            .child(button(
+                                                "保存代理",
+                                                cx,
+                                                |app, _window, cx| app.save_agent(cx),
+                                            ))
                                             .child(button("清空", cx, |app, _window, cx| {
                                                 app.clear_agent_form(cx)
                                             })),
@@ -755,5 +786,16 @@ fn state_color(state: TaskState) -> u32 {
         TaskState::Verifying => 0x9b7fd4,
         TaskState::Completed => OK,
         TaskState::Failed => BAD,
+    }
+}
+
+fn verdict_color(verdict: Verdict) -> u32 {
+    match verdict {
+        Verdict::Pass => OK,
+        Verdict::Partial => WARN,
+        Verdict::Fail => BAD,
+        // Not a rejection of the work: the verifier never answered in the
+        // grammar, so it gets its own colour instead of looking like a FAIL.
+        Verdict::SchemaError => 0x9b7fd4,
     }
 }

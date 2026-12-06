@@ -1,4 +1,5 @@
-//! End-to-end orchestration against the real `ocean-mock-agent` binary.
+//! End-to-end orchestration against the real `ocean-mock-agent` binary and a
+//! scripted agent that asks for a write permission.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,9 +12,15 @@ use chrono::{DateTime, Utc};
 use ocean_core::context::ProjectStore;
 use ocean_core::domain::{AgentConfig, Project, Role, Task, TaskState};
 use ocean_core::events::Event;
-use ocean_core::prompts::COMPLETION_MARKER;
+use ocean_core::prompts::{
+    BLOCKED_NUDGE, COMPLETION_MARKER, CONTINUATION_HINT, FINAL_REPLY_MARKER, REPEATED_REPLY_NUDGE,
+    SCHEMA_RETRY_INSTRUCTION,
+};
 use ocean_core::registry::AgentRegistry;
-use ocean_orchestrator::{AgentAssignment, Orchestrator, OrchestratorConfig, RunSummary};
+use ocean_core::verdict::Verdict;
+use ocean_orchestrator::{
+    AgentAssignment, Orchestrator, OrchestratorConfig, RunSummary, FILE_CHANGE_LIMITATIONS,
+};
 use serde_json::Value;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -27,28 +34,67 @@ fn target_dir() -> PathBuf {
         .to_path_buf()
 }
 
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root")
+        .to_path_buf()
+}
+
 /// The mock agent, built once if the binary is missing.
 fn mock_agent() -> PathBuf {
     static BINARY: OnceLock<PathBuf> = OnceLock::new();
     BINARY
         .get_or_init(|| {
             let binary = target_dir().join("ocean-mock-agent");
-            if binary.exists() {
-                return binary;
+            if !binary.exists() {
+                let status = Command::new(env!("CARGO"))
+                    .args(["build", "-p", "ocean-mock-agent"])
+                    .current_dir(workspace_root())
+                    .status();
+                assert!(
+                    status.is_ok_and(|status| status.success()),
+                    "cannot build ocean-mock-agent"
+                );
             }
-            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .and_then(Path::parent)
-                .expect("workspace root");
-            let status = Command::new(env!("CARGO"))
-                .args(["build", "-p", "ocean-mock-agent"])
-                .current_dir(root)
-                .status();
             assert!(
-                status.is_ok_and(|status| status.success()),
-                "cannot build ocean-mock-agent"
+                binary.exists(),
+                "{} is missing after the build",
+                binary.display()
             );
-            assert!(binary.exists(), "{} is missing after the build", binary.display());
+            binary
+        })
+        .clone()
+}
+
+/// The example agent that requests a write permission on every prompt turn.
+fn permission_agent() -> PathBuf {
+    static BINARY: OnceLock<PathBuf> = OnceLock::new();
+    BINARY
+        .get_or_init(|| {
+            let binary = target_dir().join("examples").join("permission_agent");
+            if !binary.exists() {
+                let status = Command::new(env!("CARGO"))
+                    .args([
+                        "build",
+                        "-p",
+                        "ocean-orchestrator",
+                        "--example",
+                        "permission_agent",
+                    ])
+                    .current_dir(workspace_root())
+                    .status();
+                assert!(
+                    status.is_ok_and(|status| status.success()),
+                    "cannot build the permission agent"
+                );
+            }
+            assert!(
+                binary.exists(),
+                "{} is missing after the build",
+                binary.display()
+            );
             binary
         })
         .clone()
@@ -65,6 +111,10 @@ fn agent_with(id: &str, directives: &str) -> AgentConfig {
         .env
         .insert("OCEAN_MOCK_DIRECTIVES".to_string(), directives.to_string());
     config
+}
+
+fn permission_agent_config(id: &str) -> AgentConfig {
+    AgentConfig::new(id, "Permission agent", permission_agent().to_string_lossy())
 }
 
 /// A temp project with `.ocean/` initialised; removed on drop.
@@ -106,6 +156,27 @@ fn fixture(name: &str) -> Fixture {
     fixture_with(name, vec![agent("mock")])
 }
 
+/// A worker and a verifier on two processes, so the verifier can be scripted
+/// without turning the worker's own prompts into audit requests: a `MOCK:`
+/// verification directive makes *every* prompt answer with a verdict.
+fn split_fixture(name: &str, worker_directives: &str, verifier_directives: &str) -> Fixture {
+    fixture_with(
+        name,
+        vec![
+            agent_with("coder", worker_directives),
+            agent_with("verifier", verifier_directives),
+        ],
+    )
+}
+
+fn split_assignment() -> AgentAssignment {
+    AgentAssignment {
+        orchestrator: "coder".to_string(),
+        coder: "coder".to_string(),
+        verifier: "verifier".to_string(),
+    }
+}
+
 fn config() -> OrchestratorConfig {
     OrchestratorConfig {
         concurrency: 4,
@@ -115,6 +186,9 @@ fn config() -> OrchestratorConfig {
         prompt_timeout: Duration::from_secs(5),
         verify: true,
         lock_ttl: None,
+        repeated_not_met_limit: 5,
+        repeated_reply_limit: 3,
+        blocked_turn_limit: 3,
     }
 }
 
@@ -148,6 +222,39 @@ fn session_entries(store: &ProjectStore, id: Uuid) -> Vec<Value> {
         .collect()
 }
 
+/// Every prompt one agent sent to a task, in order.
+fn prompts(store: &ProjectStore, id: Uuid, agent_id: &str) -> Vec<String> {
+    session_entries(store, id)
+        .into_iter()
+        .filter(|entry| entry["kind"] == "prompt" && entry["agent_id"] == agent_id)
+        .map(|entry| entry["text"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// The prompts one agent sent during one attempt.
+fn prompts_in(store: &ProjectStore, id: Uuid, agent_id: &str, attempt: u32) -> Vec<String> {
+    session_entries(store, id)
+        .into_iter()
+        .filter(|entry| {
+            entry["kind"] == "prompt"
+                && entry["agent_id"] == agent_id
+                && entry["attempt"].as_u64() == Some(u64::from(attempt))
+        })
+        .map(|entry| entry["text"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Every reply of one attempt, whatever agent produced it.
+fn replies(store: &ProjectStore, id: Uuid, attempt: u32) -> Vec<String> {
+    session_entries(store, id)
+        .into_iter()
+        .filter(|entry| {
+            entry["kind"] == "reply" && entry["attempt"].as_u64() == Some(u64::from(attempt))
+        })
+        .map(|entry| entry["text"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
 fn window(summary: &RunSummary, index: usize) -> (DateTime<Utc>, DateTime<Utc>) {
     let task = &summary.tasks[index];
     (
@@ -176,6 +283,13 @@ fn coder_task(title: &str, prompt: &str, path: &str) -> Task {
     task
 }
 
+fn reason_of(summary: &RunSummary, index: usize) -> String {
+    summary.tasks[index]
+        .reason
+        .clone()
+        .unwrap_or_else(|| panic!("task {index} has no reason"))
+}
+
 #[tokio::test]
 async fn an_unusable_planner_reply_falls_back_to_a_single_coder_task() {
     let fixture = fixture("plan-fallback");
@@ -187,7 +301,10 @@ async fn an_unusable_planner_reply_falls_back_to_a_single_coder_task() {
     assert_eq!(tasks.len(), 1);
     assert_eq!(tasks[0].role, Role::Coder);
     assert_eq!(tasks[0].prompt, goal);
-    assert!(tasks[0].write_paths.is_empty(), "the fallback task is unconstrained");
+    assert!(
+        tasks[0].write_paths.is_empty(),
+        "the fallback task is unconstrained"
+    );
     assert_eq!(orchestrator.snapshot().tasks, tasks);
 }
 
@@ -203,7 +320,13 @@ async fn a_multi_batch_plan_completes_and_batches_do_not_overlap() {
     assert!(!summary.cancelled);
     assert_eq!(summary.tasks.len(), 3);
     for task in &summary.tasks {
-        assert_eq!(task.state, TaskState::Completed, "{}: {:?}", task.title, task.reason);
+        assert_eq!(
+            task.state,
+            TaskState::Completed,
+            "{}: {:?}",
+            task.title,
+            task.reason
+        );
     }
     let first_batch_end = summary.tasks[..2]
         .iter()
@@ -317,14 +440,26 @@ async fn a_batch_never_runs_more_tasks_than_the_concurrency_limit() {
     assert!(!summary.cancelled);
     assert_eq!(summary.tasks.len(), 5);
     for task in &summary.tasks {
-        assert_eq!(task.state, TaskState::Completed, "{}: {:?}", task.title, task.reason);
+        assert_eq!(
+            task.state,
+            TaskState::Completed,
+            "{}: {:?}",
+            task.title,
+            task.reason
+        );
     }
     assert!(
         peak_scheduled <= 2,
         "{peak_scheduled} tasks were scheduled at once with concurrency 2"
     );
-    assert_eq!(peak_scheduled, 2, "the limit was never reached, so the cap is untested");
-    assert!(surplus_waited, "the surplus tasks never waited while two slots were busy");
+    assert_eq!(
+        peak_scheduled, 2,
+        "the limit was never reached, so the cap is untested"
+    );
+    assert!(
+        surplus_waited,
+        "the surplus tasks never waited while two slots were busy"
+    );
 
     // The same cap, read off the windows the run recorded.
     let windows: Vec<_> = (0..5).map(|index| window(&summary, index)).collect();
@@ -342,40 +477,62 @@ async fn a_batch_never_runs_more_tasks_than_the_concurrency_limit() {
 
 #[tokio::test]
 async fn the_completion_loop_probes_until_the_agent_reports_completion() {
-    let fixture = fixture_with("complete-after", vec![agent_with("mock", "MOCK:complete_after=3")]);
+    let fixture = fixture_with(
+        "complete-after",
+        vec![agent_with("mock", "MOCK:complete_after=3")],
+    );
     let mut config = config();
     config.verify = false;
     let orchestrator = orchestrator(&fixture, config, AgentAssignment::single("mock"));
-    let task = coder_task("slow reporter", "MOCK:complete_after=3", "src/a.rs");
+    let task = coder_task("slow reporter", "do the thing", "src/a.rs");
     let id = task.id;
 
     let summary = orchestrator.execute(vec![task]).await;
 
-    assert_eq!(summary.tasks[0].state, TaskState::Completed, "{:?}", summary.tasks[0].reason);
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
     let saved = fixture.store.load_tasks().expect("tasks.json");
     let result = saved[0].result.as_ref().expect("a recorded result");
     assert!(result.reported_complete);
     assert_eq!(result.probes, 2);
 
-    let prompts = session_entries(&fixture.store, id)
-        .into_iter()
-        .filter(|entry| entry["kind"] == "prompt")
-        .count();
-    assert_eq!(prompts, 3, "one task prompt plus two status probes");
+    let sent = prompts(&fixture.store, id, "mock");
+    assert_eq!(
+        sent.len(),
+        4,
+        "kickoff, two status probes and the final-reply gate"
+    );
+    assert!(
+        sent[0].contains(COMPLETION_MARKER),
+        "only the kickoff carries the contract"
+    );
+    // Every probe is the hint alone: no goal, no contract, no verdict schema.
+    for probe in &sent[1..3] {
+        assert_eq!(probe, CONTINUATION_HINT);
+        assert!(!probe.contains(COMPLETION_MARKER));
+    }
+    assert!(sent[3].contains(FINAL_REPLY_MARKER));
 }
 
 #[tokio::test]
 async fn an_agent_that_never_reports_completion_fails_after_max_probes() {
-    let fixture = fixture_with("never-complete", vec![agent_with("mock", "MOCK:never_complete")]);
+    let fixture = fixture_with(
+        "never-complete",
+        vec![agent_with("mock", "MOCK:never_complete")],
+    );
     let mut config = config();
     config.max_probes = 2;
     let orchestrator = orchestrator(&fixture, config, AgentAssignment::single("mock"));
-    let task = coder_task("silent", "MOCK:never_complete", "src/a.rs");
+    let task = coder_task("silent", "do the thing", "src/a.rs");
 
     let summary = orchestrator.execute(vec![task]).await;
 
     assert_eq!(summary.tasks[0].state, TaskState::Failed);
-    let reason = summary.tasks[0].reason.as_deref().unwrap_or_default();
+    let reason = reason_of(&summary, 0);
     assert!(reason.contains("2 status probe"), "{reason}");
     let saved = fixture.store.load_tasks().expect("tasks.json");
     let result = saved[0].result.as_ref().expect("a recorded result");
@@ -384,60 +541,564 @@ async fn an_agent_that_never_reports_completion_fails_after_max_probes() {
 }
 
 #[tokio::test]
-async fn a_failing_verification_requeues_the_task_and_a_passing_one_completes_it() {
-    let fixture = fixture_with(
-        "verify-retry",
-        vec![agent_with("mock", "MOCK:fail_verification_first=1")],
+async fn a_passing_verdict_completes_the_task_and_the_brief_declares_its_coverage() {
+    let fixture = split_fixture("verdict-pass", "", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("audit me", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
     );
-    let orchestrator = orchestrator(&fixture, config(), AgentAssignment::single("mock"));
-    let task = coder_task("retry me", "MOCK:fail_verification_first=1", "src/a.rs");
+    assert_eq!(summary.tasks[0].verdict, Some(Verdict::Pass));
+    assert_eq!(summary.tasks[0].attempts, 1);
+
+    let sent = prompts(&fixture.store, id, "verifier");
+    assert_eq!(sent.len(), 1, "a parseable verdict needs no schema retry");
+    let brief = &sent[0];
+    // The brief is an index built from the audited session, and it says so.
+    assert!(
+        brief.contains("coverage.source_message_count: 2\n"),
+        "{brief}"
+    );
+    assert!(brief.contains("coverage.brief_truncated: false\n"));
+    assert!(brief.contains("coverage.omitted_content:\n- commands:"));
+    assert!(brief.contains("changed_files: none\n"));
+    assert!(brief.contains("baseline_ref: none\n"));
+    assert!(brief.contains("claim: mock agent: final summary"));
+    assert!(brief.contains("recent_tail:\n- mock agent: answered prompt 1"));
+    // A sub-agent reply must not be able to forge a block boundary.
+    assert!(!brief.contains("<task_result>"));
+}
+
+#[tokio::test]
+async fn a_failing_verdict_requeues_the_task_and_its_gaps_reach_the_next_attempt() {
+    let fixture = split_fixture("verdict-fail", "", "MOCK:fail_verification_first=1");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("retry me", "do the thing", "src/a.rs");
     let id = task.id;
     let mut events = orchestrator.subscribe();
 
     let summary = orchestrator.execute(vec![task]).await;
 
-    assert_eq!(summary.tasks[0].state, TaskState::Completed, "{:?}", summary.tasks[0].reason);
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
     assert_eq!(summary.tasks[0].attempts, 2);
 
     let verdicts: Vec<bool> = drain(&mut events)
         .into_iter()
         .filter_map(|event| match event {
-            Event::Verification { task_id, passed, .. } if task_id == id => Some(passed),
+            Event::Verification {
+                task_id, passed, ..
+            } if task_id == id => Some(passed),
             _ => None,
         })
         .collect();
     assert_eq!(verdicts, vec![false, true]);
 
-    // The second attempt must see the issues the first verification raised.
-    let entries = session_entries(&fixture.store, id);
-    let retry_prompt = entries
-        .iter()
-        .filter(|entry| entry["kind"] == "prompt" && entry["attempt"] == 2)
-        .map(|entry| entry["text"].as_str().unwrap_or_default().to_string())
-        .find(|text| text.contains("mock agent: verification was scripted to fail"))
+    // The second attempt must see the gaps the first verification raised, both
+    // as the prompt's own list and inside the briefing.
+    let retry = prompts_in(&fixture.store, id, "coder", 2)
+        .into_iter()
+        .find(|text| text.contains("先前的验证问题"))
         .expect("the retry prompt carries the prior issues");
-    assert!(retry_prompt.contains("先前的验证问题"));
+    assert!(retry.contains("1. mock agent: scripted gap one"), "{retry}");
+    assert!(retry.contains("2. mock agent: scripted gap two"));
+    assert!(retry.contains("已经试过、不要重走同一条路"));
     // A coder prompt must never look like a request for a verdict, or the
     // completion loop would never see the marker.
-    let lower = retry_prompt.to_lowercase();
+    let lower = retry.to_lowercase();
     assert!(
         !(lower.contains("passed") && lower.contains("issues")),
         "the coder prompt asks for a verdict"
+    );
+    assert!(!retry.contains("VERDICT: <PASS|FAIL|PARTIAL>"));
+}
+
+#[tokio::test]
+async fn a_partial_verdict_is_not_a_pass_and_keeps_its_label() {
+    let fixture = split_fixture("verdict-partial", "", "MOCK:verdict=PARTIAL");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let mut task = coder_task("half done", "do the thing", "src/a.rs");
+    task.max_attempts = 2;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(
+        summary.tasks[0].attempts, 2,
+        "PARTIAL is retried like a failure"
+    );
+    assert_eq!(summary.tasks[0].verdict, Some(Verdict::Partial));
+    let reason = reason_of(&summary, 0);
+    assert!(
+        reason.contains("verification failed after 2 attempt(s)"),
+        "{reason}"
+    );
+    assert!(reason.contains("mock agent: scripted gap one"), "{reason}");
+}
+
+#[tokio::test]
+async fn a_schema_error_is_retried_once_and_then_accepted() {
+    let fixture = split_fixture("schema-retry", "", "MOCK:schema_error_first=1");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("audit me", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    assert_eq!(summary.tasks[0].verdict, Some(Verdict::Pass));
+    assert_eq!(
+        summary.tasks[0].attempts, 1,
+        "the coder is not re-run for a schema error"
+    );
+
+    let sent = prompts(&fixture.store, id, "verifier");
+    assert_eq!(
+        sent.len(),
+        2,
+        "one verification prompt and one schema retry"
+    );
+    assert_eq!(sent[1], SCHEMA_RETRY_INSTRUCTION);
+    assert_eq!(
+        prompts(&fixture.store, id, "coder").len(),
+        2,
+        "kickoff and final reply only"
+    );
+}
+
+#[tokio::test]
+async fn two_schema_errors_fail_the_task_without_re_running_the_coder() {
+    let fixture = split_fixture("schema-error", "", "MOCK:schema_error_first=2");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("audit me", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(summary.tasks[0].attempts, 1);
+    let reason = reason_of(&summary, 0);
+    assert!(
+        reason.contains("verification verdict could not be parsed"),
+        "{reason}"
+    );
+    assert_eq!(
+        prompts(&fixture.store, id, "coder").len(),
+        2,
+        "the coder must not be re-run for an unreadable verdict"
+    );
+    assert_eq!(
+        prompts(&fixture.store, id, "verifier").len(),
+        2,
+        "exactly one retry"
+    );
+}
+
+#[tokio::test]
+async fn the_same_gaps_five_times_pause_the_task_without_progress() {
+    let fixture = split_fixture("gap-breaker", "", "MOCK:fail_verification");
+    let mut config = config();
+    config.repeated_not_met_limit = 3;
+    let orchestrator = orchestrator(&fixture, config, split_assignment());
+    let mut task = coder_task("stuck", "do the thing", "src/a.rs");
+    task.max_attempts = 10;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(
+        summary.tasks[0].attempts, 3,
+        "the breaker stops the retry budget"
+    );
+    assert_eq!(reason_of(&summary, 0), "paused(no_progress)");
+}
+
+#[tokio::test]
+async fn three_identical_replies_pause_the_completion_loop() {
+    let fixture = split_fixture("reply-breaker", "MOCK:repeat_reply", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("loops", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(
+        reason_of(&summary, 0),
+        "paused(no_progress_after_completion_claim)"
+    );
+    let sent = prompts(&fixture.store, id, "coder");
+    assert_eq!(
+        sent.len(),
+        3,
+        "kickoff plus the two probes that repeated it"
+    );
+    assert_eq!(sent[1], CONTINUATION_HINT);
+    assert!(sent[2].starts_with(CONTINUATION_HINT));
+    assert!(sent[2].contains(REPEATED_REPLY_NUDGE), "{}", sent[2]);
+}
+
+#[tokio::test]
+async fn the_final_reply_gate_retries_an_empty_reply_once_and_still_verifies() {
+    let fixture = split_fixture("final-reply", "MOCK:empty_final_reply_first=1", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("hand over", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    let finals: Vec<String> = prompts(&fixture.store, id, "coder")
+        .into_iter()
+        .filter(|text| text.contains(FINAL_REPLY_MARKER))
+        .collect();
+    assert_eq!(
+        finals.len(),
+        2,
+        "an empty final reply is asked for exactly once more"
+    );
+    let logged = session_entries(&fixture.store, id)
+        .into_iter()
+        .find(|entry| entry["kind"] == "final_reply")
+        .expect("the final reply is logged");
+    assert!(logged["text"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("final summary"));
+    assert_eq!(prompts(&fixture.store, id, "verifier").len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_final_reply_twice_still_goes_to_verification() {
+    let fixture = split_fixture("final-reply-empty", "MOCK:empty_final_reply", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("hand over", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    let finals = prompts(&fixture.store, id, "coder")
+        .into_iter()
+        .filter(|text| text.contains(FINAL_REPLY_MARKER))
+        .count();
+    assert_eq!(finals, 2, "the gate gives up after the second empty reply");
+    assert_eq!(prompts(&fixture.store, id, "verifier").len(), 1);
+    // The completion report survives an empty hand-over.
+    assert!(replies(&fixture.store, id, 1)
+        .iter()
+        .any(|reply| reply.contains(COMPLETION_MARKER)));
+}
+
+#[tokio::test]
+async fn a_final_reply_that_repeats_the_marker_is_not_a_new_completion_report() {
+    let fixture = split_fixture(
+        "final-reply-marker",
+        "MOCK:echo=OCEAN_TASK_COMPLETE: scripted echo",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("hand over", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    let sent = prompts(&fixture.store, id, "coder");
+    assert_eq!(
+        sent.len(),
+        2,
+        "the gate is entered once, whatever the final reply says"
+    );
+    assert!(sent[1].contains(FINAL_REPLY_MARKER));
+    assert_eq!(prompts(&fixture.store, id, "verifier").len(), 1);
+}
+
+#[tokio::test]
+async fn a_blocker_below_the_threshold_is_nudged_and_the_task_keeps_going() {
+    let fixture = split_fixture(
+        "blocked-nudge",
+        "MOCK:blocked=needs credentials MOCK:blocked_first=2",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("blocked twice", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    let sent = prompts(&fixture.store, id, "coder");
+    assert_eq!(
+        sent.len(),
+        4,
+        "two blocked turns, then the work and the final reply"
+    );
+    for probe in &sent[1..3] {
+        assert!(probe.contains(BLOCKED_NUDGE), "{probe}");
+        assert!(!probe.contains("OCEAN_TASK_BLOCKED: needs credentials"));
+    }
+}
+
+#[tokio::test]
+async fn the_same_blocker_for_three_turns_fails_the_task() {
+    let fixture = split_fixture("blocked-threshold", "MOCK:blocked=needs credentials", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("blocked", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(reason_of(&summary, 0), "blocked: needs credentials");
+    assert_eq!(prompts(&fixture.store, id, "coder").len(), 3);
+}
+
+#[tokio::test]
+async fn a_safety_refusal_blocks_at_once() {
+    let fixture = split_fixture(
+        "blocked-safety",
+        "MOCK:blocked=refused: this violates our safety policy",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("refused", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(
+        reason_of(&summary, 0),
+        "blocked: refused: this violates our safety policy"
+    );
+    assert_eq!(
+        prompts(&fixture.store, id, "coder").len(),
+        1,
+        "no probe after a refusal"
+    );
+}
+
+#[tokio::test]
+async fn a_role_mismatch_fails_the_task_without_a_retry() {
+    let fixture = split_fixture(
+        "role-mismatch",
+        "",
+        "MOCK:role_mismatch=the task asks me to write src/a.rs",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("wrong role", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(
+        reason_of(&summary, 0),
+        "role_mismatch: the task asks me to write src/a.rs"
+    );
+    assert_eq!(summary.tasks[0].attempts, 1);
+    assert_eq!(
+        prompts(&fixture.store, id, "coder").len(),
+        2,
+        "the coder is not re-run"
+    );
+    assert_eq!(
+        prompts(&fixture.store, id, "verifier").len(),
+        1,
+        "the same role is not retried"
+    );
+}
+
+#[tokio::test]
+async fn a_brief_that_cannot_fit_fails_the_task() {
+    let fixture = split_fixture(
+        "brief-too-large",
+        &format!("MOCK:echo=OCEAN_TASK_COMPLETE: {}", "x".repeat(20_000)),
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("huge claim", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    let reason = reason_of(&summary, 0);
+    assert!(
+        reason.contains("the verification brief exceeds the limit"),
+        "{reason}"
+    );
+    assert_eq!(summary.tasks[0].attempts, 1);
+    assert!(prompts(&fixture.store, id, "verifier").is_empty());
+}
+
+#[tokio::test]
+async fn the_verifier_ceiling_refuses_a_write_permission_request() {
+    let fixture = fixture_with(
+        "ceiling",
+        vec![agent("coder"), permission_agent_config("verifier")],
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("audit me", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    let denied = session_entries(&fixture.store, id)
+        .into_iter()
+        .filter(|entry| entry["kind"] == "permission")
+        .find(|entry| entry["decision"] == "deny")
+        .expect("the ceiling denial is logged");
+    assert_eq!(denied["agent_id"], "verifier");
+    assert_eq!(denied["tool_call"], "write src/a.rs");
+    assert_eq!(denied["selected"], "reject");
+    assert!(
+        denied["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("verifier may not Write"),
+        "{denied}"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_task_reports_what_it_observed_to_its_parent() {
+    let fixture = split_fixture("report", "", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("report me", "MOCK:write=src/a.rs::hello", "src/a.rs");
+    let id = task.id;
+    let mut events = orchestrator.subscribe();
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    let report = summary.tasks[0]
+        .report
+        .clone()
+        .expect("a terminal task reports to its parent");
+    assert_eq!(report.run_status, "completed");
+    assert_eq!(report.requested_role, Role::Coder);
+    assert_eq!(report.model_verdict, Some(Verdict::Pass));
+    assert_eq!(report.file_change, vec!["src/a.rs".to_string()]);
+    assert!(report.final_text.contains("final summary"));
+    assert!(report.error_message.is_none());
+
+    let formatted = report.format();
+    assert!(formatted.contains(FILE_CHANGE_LIMITATIONS));
+    for line in [
+        "run_status: completed\n",
+        "requested_role: coder\n",
+        "resolved_role: coder\n",
+        "model_verdict: pass\n",
+        "file_change: src/a.rs\n",
+        "file_change_limitations: ",
+        "final_text: ",
+        "error_message: \n",
+    ] {
+        assert!(
+            formatted.contains(line),
+            "{line:?} missing from {formatted}"
+        );
+    }
+
+    let published = drain(&mut events)
+        .into_iter()
+        .find_map(|event| match event {
+            Event::TaskReport { task_id, report } if task_id == id => Some(report),
+            _ => None,
+        })
+        .expect("the report is published on the event bus");
+    assert_eq!(published, formatted);
+    assert!(session_entries(&fixture.store, id)
+        .iter()
+        .any(|entry| entry["kind"] == "task_report"));
+}
+
+#[tokio::test]
+async fn a_failed_task_reports_its_error_and_its_file_change() {
+    let fixture = split_fixture(
+        "report-failed",
+        "MOCK:blocked=needs credentials MOCK:write=src/a.rs::hello",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("blocked", "do the thing", "src/a.rs");
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    let report = summary.tasks[0].report.clone().expect("a report");
+    assert_eq!(report.run_status, "failed");
+    assert_eq!(report.model_verdict, None, "nothing was audited");
+    assert_eq!(report.file_change, vec!["src/a.rs".to_string()]);
+    assert_eq!(
+        report.error_message.as_deref(),
+        Some("blocked: needs credentials")
+    );
+    assert!(
+        report.format().contains("model_verdict: missing\n"),
+        "{}",
+        report.format()
     );
 }
 
 #[tokio::test]
 async fn verification_that_never_passes_fails_the_task_after_max_attempts() {
-    let fixture = fixture("verify-exhaust");
-    let orchestrator = orchestrator(&fixture, config(), AgentAssignment::single("mock"));
-    // Only this task's verification prompts carry the directive, so the shared
-    // verifier process keeps failing them while auditing the other task.
-    let mut doomed = coder_task("doomed", "MOCK:fail_verification_first=99", "src/a.rs");
+    let fixture = split_fixture("verify-exhaust", "", "MOCK:fail_verification");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let mut doomed = coder_task("doomed", "do the thing", "src/a.rs");
     doomed.max_attempts = 2;
     let doomed_id = doomed.id;
-    let healthy = coder_task("healthy", "do the other thing", "src/b.rs");
 
-    let summary = orchestrator.execute(vec![doomed, healthy]).await;
+    let summary = orchestrator.execute(vec![doomed]).await;
 
     let doomed = &summary.tasks[0];
     assert_eq!(doomed.state, TaskState::Failed);
@@ -452,21 +1113,14 @@ async fn verification_that_never_passes_fails_the_task_after_max_attempts() {
         .and_then(|task| task.verification.as_ref())
         .expect("the last verdict stays on the task");
     assert!(!verdict.passed);
+    assert_eq!(verdict.verdict, Verdict::Fail);
     assert!(
         verdict
-            .issues
+            .gaps
             .iter()
-            .any(|issue| issue.contains("mock agent: verification was scripted to fail")),
+            .any(|gap| gap.contains("mock agent: scripted gap one")),
         "{:?}",
-        verdict.issues
-    );
-
-    // One exhausted task must not abort the batch.
-    assert_eq!(
-        summary.tasks[1].state,
-        TaskState::Completed,
-        "{:?}",
-        summary.tasks[1].reason
+        verdict.gaps
     );
 }
 
@@ -481,15 +1135,18 @@ async fn a_verifier_task_is_one_prompt_whose_verdict_decides_it() {
 
     let summary = orchestrator.execute(vec![passing, failing]).await;
 
-    assert_eq!(summary.tasks[0].state, TaskState::Completed, "{:?}", summary.tasks[0].reason);
-    assert_eq!(summary.tasks[1].state, TaskState::Failed);
-    assert!(
-        summary.tasks[1]
-            .reason
-            .as_deref()
-            .unwrap_or_default()
-            .contains("mock agent: verification was scripted to fail")
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
     );
+    assert_eq!(summary.tasks[1].state, TaskState::Failed);
+    assert!(summary.tasks[1]
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .contains("mock agent: scripted gap one"));
     let prompts = session_entries(&fixture.store, summary.tasks[0].id)
         .into_iter()
         .filter(|entry| entry["kind"] == "prompt")
@@ -510,7 +1167,12 @@ async fn an_expired_lease_is_reaped_while_the_run_is_active() {
 
     let summary = orchestrator.execute(vec![task]).await;
 
-    assert_eq!(summary.tasks[0].state, TaskState::Completed, "{:?}", summary.tasks[0].reason);
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
     let reaped = drain(&mut events).into_iter().any(|event| {
         matches!(
             event,
@@ -556,7 +1218,10 @@ async fn a_subscriber_sees_the_state_sequence_the_output_and_the_written_files()
             _ => None,
         })
         .collect();
-    assert!(chunks.len() >= 2, "expected streamed chunks, got {chunks:?}");
+    assert!(
+        chunks.len() >= 2,
+        "expected streamed chunks, got {chunks:?}"
+    );
     assert!(chunks.concat().contains(COMPLETION_MARKER));
 
     let saved = fixture.store.load_tasks().expect("tasks.json");
@@ -568,8 +1233,17 @@ async fn a_subscriber_sees_the_state_sequence_the_output_and_the_written_files()
         .into_iter()
         .map(|entry| entry["kind"].as_str().unwrap_or_default().to_string())
         .collect();
-    for kind in ["prompt", "reply", "verification"] {
-        assert!(kinds.iter().any(|logged| logged == kind), "{kind} not logged: {kinds:?}");
+    for kind in [
+        "prompt",
+        "reply",
+        "final_reply",
+        "verification",
+        "task_report",
+    ] {
+        assert!(
+            kinds.iter().any(|logged| logged == kind),
+            "{kind} not logged: {kinds:?}"
+        );
     }
 }
 
@@ -624,7 +1298,12 @@ async fn an_agent_that_cannot_be_spawned_fails_only_its_own_task() {
 
     let summary = orchestrator.execute(vec![good, bad]).await;
 
-    assert_eq!(summary.tasks[0].state, TaskState::Completed, "{:?}", summary.tasks[0].reason);
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
     assert_eq!(summary.tasks[1].state, TaskState::Failed);
     let reason = summary.tasks[1].reason.as_deref().unwrap_or_default();
     assert!(reason.contains("ocean-no-such-agent-4f2c"), "{reason}");
