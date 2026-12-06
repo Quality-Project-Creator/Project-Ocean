@@ -70,6 +70,8 @@ Status: active | Fan-in: 0（终端用户）| Fan-out: 2
 
 - `cargo test -p ocean-cli`（21 个：6 单元 + 15 集成）：slug / 短 id / snake 渲染、每个 verdict 的标签、按 verdict 而非 gaps 推导原因、从报告取终态原因；集成覆盖建项目后可见、broken 根、`agents list` 预设 ≥ 10、`agents add` 持久化与非法 id、未知项目 / 缺 `--goal` 退出码、`status` 快照与每个 verdict 标签、`status` 打印落盘报告与终态原因、`run --mock` 端到端、`--no-verify`、任务失败非零退出、`run` 打印父任务报告、`--json` 每行可解析。
 
+- 门禁与 CI：本地与 CI 均通过 `./scripts/verify.sh` 执行（fmt → clippy → build → test → 可选 `--ui`），工作流见 `.github/workflows/ci.yml` 的 `headless` 与 `ocean-ui` 两个 job。
+
 ## Key Decisions
 
 - 真实智能体路径未在自动化测试中验证，端到端证据全部来自 mock。

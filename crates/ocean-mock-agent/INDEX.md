@@ -76,6 +76,8 @@ Status: active | Fan-in: 0（代码）| Fan-out: 0
 
 - `cargo test -p ocean-mock-agent`（45 个：16 个指令单测 + 21 个进程内端到端 + 8 个 stdio）：指令解析与回答规则、三种 verdict 与缺口形状、schema 错误、判定规则正反例、最终回复门（无标记 / 不写文件 / 计数不动 / 空回复）、blocked、角色不匹配、重复回复、优先级、握手、流式、各旧指令行为、取消、未知 session、环境变量指令、畸形输入、未实现方法、干净退出。
 
+- 门禁与 CI：本地与 CI 均通过 `./scripts/verify.sh` 执行（fmt → clippy → build → test → 可选 `--ui`），工作流见 `.github/workflows/ci.yml` 的 `headless` 与 `ocean-ui` 两个 job。
+
 ## Key Decisions
 
 - 独立二进制、不依赖 `ocean-core`，以便冒充任意真实智能体。

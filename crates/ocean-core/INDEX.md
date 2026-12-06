@@ -114,6 +114,8 @@ Status: active | Fan-in: 4 | Fan-out: 0（仅外部 crate）
 
 - `cargo test -p ocean-core`（105 个）：brief 10、briefing 3、ceiling 4、context 7、domain 8、events 1、fingerprint 5、lock 15、projects 8、prompts 17、registry 13、verdict 14。覆盖：领域/事件 serde 往返（含旧 `VerificationResult` 兼容）、上下文读写、锁（冲突串行化、无冲突并行、释放唤醒、TTL、规范化、快照）、注册表（预设数量与合法性、合并覆盖、保存往返、非法配置）、项目索引、verdict 文法各分支与缺口上限、指纹稳定性与 FNV 向量、brief 降级路径与转义、角色天花板矩阵、briefing 顺序与占位符、提示词（渲染、完成标记、措辞契约、计划解析）。
 
+- 门禁与 CI：本地与 CI 均通过 `./scripts/verify.sh` 执行（fmt → clippy → build → test → 可选 `--ui`），工作流见 `.github/workflows/ci.yml` 的 `headless` 与 `ocean-ui` 两个 job。
+
 ## Key Decisions
 
 - 编排器不放进本 crate，避免与 `ocean-acp` 循环依赖。

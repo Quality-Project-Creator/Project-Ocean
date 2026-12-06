@@ -73,6 +73,8 @@ Status: active | Fan-in: 1 | Fan-out: 1
 - `cargo test -p ocean-acp`（19 个：9 个权限单测 + 10 个集成）。权限单测覆盖自动批准 / 拒绝 / 回调选 id / 未知 id 取消 / 无匹配选项、角色天花板全矩阵、拒绝原因文本、kind 优先于 name、无法分类归 `Other`、其它策略不带 `reason`；集成覆盖握手与会话 id、普通提示返回 `end_turn`、流式先于 prompt 返回、`complete_after=2`、`never_complete`、`write=` 落盘、提示超时、取消、进程被杀、命令不存在。
 - 依赖 `target/<profile>/ocean-mock-agent`，缺失时测试会先 `cargo build -p ocean-mock-agent`。
 
+- 门禁与 CI：本地与 CI 均通过 `./scripts/verify.sh` 执行（fmt → clippy → build → test → 可选 `--ui`），工作流见 `.github/workflows/ci.yml` 的 `headless` 与 `ocean-ui` 两个 job。
+
 ## Key Decisions
 
 - 用 `tokio::process::Command` + `tokio_util::compat` + SDK `ByteStreams`，而不是 SDK 的 `process` 特性：需要自己设置 cwd、检测进程死亡并能主动 kill。

@@ -87,6 +87,8 @@ Status: active | Fan-in: 2 | Fan-out: 2
 - `cargo test -p ocean-orchestrator`（37 个：4 单元 + 32 集成 + 1 doctest）。单元覆盖连击计数与追问文案；集成覆盖规划回退、多批次不重叠、路径冲突串行 / 无冲突并行、并发上限、完成确认轮询、探测耗尽、最终回复门（含空回复重试一次）、verdict 通过 / FAIL 回灌 / PARTIAL 标签、schema 重试一次成功、两次 schema 错误不重跑 coder、缺口指纹熔断、重复回复熔断、blocked 阈值与安全例外、`ROLE_MISMATCH`、brief coverage 与超限失败、verifier 工具天花板拒绝写权限、父任务报告内容与免责、依赖失败、租约 TTL、取消、agent 启动失败。
 - 依赖 mock 二进制 `target/<profile>/ocean-mock-agent` 与 `target/<profile>/examples/permission_agent`；缺失时测试会先 `cargo build` 它们。
 
+- 门禁与 CI：本地与 CI 均通过 `./scripts/verify.sh` 执行（fmt → clippy → build → test → 可选 `--ui`），工作流见 `.github/workflows/ci.yml` 的 `headless` 与 `ocean-ui` 两个 job。
+
 ## Key Decisions
 
 - 独立成 crate 而非放进 `ocean-core`，以避免 `ocean-core` ↔ `ocean-acp` 循环依赖。

@@ -50,12 +50,12 @@
   - [x] SubTask 7.4: 全仓 `cargo fmt`（在所有代码改动完成后执行，避免反复 churn）
   - [x] SubTask 7.5: 本地跑通 `scripts/verify.sh`（含 `OCEAN_VERIFY_UI=1` 的 UI 检查）
 
-- [ ] Task 8: 文档同步、提交推送与 CI 全绿
-  - [ ] SubTask 8.1: Tier A 索引同步：`AGENTS.md` 与六个 crate 的 `INDEX.md`（新契约、配置项、行数、测试数、门禁脚本、CI、归属）
-  - [ ] SubTask 8.2: `README.md`：新行为说明、CI 与门禁用法、minimax-code 归属与 MIT 声明
-  - [ ] SubTask 8.3: 全量验证（门禁脚本 + `cargo check -p ocean-ui`）
-  - [ ] SubTask 8.4: 提交到当前分支 `trae/agent-ASBP2p` 并推送，创建 PR 到默认分支 `trae/agent-RJEZWk`
-  - [ ] SubTask 8.5: 观察 CI 运行；任何 job 失败则定位修复、重新提交推送，直至全部全绿
+- [x] Task 8: 文档同步、提交推送与 CI 全绿
+  - [x] SubTask 8.1: Tier A 索引同步：`AGENTS.md` 与六个 crate 的 `INDEX.md`（新契约、配置项、行数、测试数、门禁脚本、CI、归属）
+  - [x] SubTask 8.2: `README.md`：新行为说明、CI 与门禁用法、minimax-code 归属与 MIT 声明
+  - [x] SubTask 8.3: 全量验证（门禁脚本 + `cargo check -p ocean-ui`）
+  - [x] SubTask 8.4: 提交到当前分支 `trae/agent-ASBP2p` 并推送，创建 PR 到默认分支 `trae/agent-RJEZWk`
+  - [x] SubTask 8.5: 观察 CI 运行；任何 job 失败则定位修复、重新提交推送，直至全部全绿
 
 # Task Dependencies
 - Task 1 是所有后续任务的前置（契约与纯函数）
