@@ -514,6 +514,12 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
             &task.title,
             detail,
         );
+        if output == Output::Verbose {
+            let log = std::fs::read_to_string(store.session_path(task.id)).unwrap_or_default();
+            for line in permission_lines(&log) {
+                outln!("           {line}");
+            }
+        }
     }
     if output == Output::NeedsYou {
         let waiting = tasks.iter().filter(|task| needs_you(task.state)).count();
@@ -623,6 +629,48 @@ fn persisted_report(store: &ProjectStore, task: &Task) -> Option<String> {
         .next_back()
 }
 
+/// Characters of a permission's arguments printed before they are cut; the
+/// session log keeps the whole value.
+const ARGUMENT_CHARS: usize = 400;
+
+/// The permission decisions a session log recorded, one line each: the tool the
+/// agent named and the exact arguments it asked with, what was answered and why
+/// a refusal went back. Only `--verbose` prints them.
+fn permission_lines(session_log: &str) -> Vec<String> {
+    session_log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry["kind"] == "permission")
+        .map(|entry| {
+            let tool = entry["tool_name"]
+                .as_str()
+                .or_else(|| entry["tool_call"].as_str())
+                .unwrap_or("?");
+            let mut line = format!("permission: {tool}");
+            if let Some(arguments) = entry["arguments"].as_str() {
+                line.push(' ');
+                line.push_str(&clip(arguments, ARGUMENT_CHARS));
+            }
+            let decision = entry["decision"].as_str().unwrap_or("?");
+            line.push_str(&format!(" -> {decision}"));
+            if let Some(reason) = entry["reason"].as_str() {
+                line.push_str(&format!(" ({reason})"));
+            }
+            line
+        })
+        .collect()
+}
+
+/// `text` cut to `max` characters, with an ellipsis when something was cut.
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max).collect();
+    clipped.push('…');
+    clipped
+}
+
 /// The terminal reason a parent report recorded, e.g. `paused(no_progress)`,
 /// `blocked: …` or `role_mismatch: …`.
 ///
@@ -657,6 +705,7 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
     let registry = AgentRegistry::load(None).context("cannot load the agent registry")?;
     let assignment = assignment(&mut project, &registry, args.mock, args.agent.as_deref())?;
     let output = Output::of(args.json, args.verbose);
+    let root = project.root.clone();
 
     let config = OrchestratorConfig {
         concurrency: args.concurrency,
@@ -721,6 +770,17 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
     }
 
     print_summary(&summary, output)?;
+    if output == Output::Verbose {
+        // Permission decisions only reach the CLI through the session logs, so
+        // they are printed once the run has written them all.
+        let store = ProjectStore::new(&root);
+        for task in &summary.tasks {
+            let log = std::fs::read_to_string(store.session_path(task.id)).unwrap_or_default();
+            for line in permission_lines(&log) {
+                outln!("  [task {}] {line}", short(&task.id.to_string()));
+            }
+        }
+    }
     let unfinished = summary
         .tasks
         .iter()
@@ -1323,6 +1383,39 @@ mod tests {
             AttentionPolicy::from(AttentionArg::Continue),
             AttentionPolicy::Continue
         );
+    }
+
+    #[test]
+    fn a_permission_line_names_the_tool_and_its_exact_arguments() {
+        let log = concat!(
+            r#"{"kind":"permission","tool_call":"write src/a.rs","tool_name":"fs_write","arguments":"{\"path\":\"src/a.rs\"}","decision":"deny","selected":"reject_once","reason":"role ceiling: verifier may not Write (tool: fs_write)"}"#,
+            "\n",
+            r#"{"kind":"permission","tool_call":"call-2","decision":"allow","selected":"allow_once","reason":null}"#,
+            "\n",
+        );
+        let lines = permission_lines(log);
+        assert_eq!(
+            lines[0],
+            r#"permission: fs_write {"path":"src/a.rs"} -> deny (role ceiling: verifier may not Write (tool: fs_write))"#
+        );
+        assert_eq!(
+            lines[1], "permission: call-2 -> allow",
+            "a request without a name or arguments shows none"
+        );
+    }
+
+    #[test]
+    fn a_long_permission_argument_is_cut_for_the_terminal() {
+        let arguments = "x".repeat(ARGUMENT_CHARS + 10);
+        let log = format!(
+            r#"{{"kind":"permission","tool_call":"call-1","tool_name":"fs_write","arguments":"{arguments}","decision":"allow"}}"#
+        );
+        let lines = permission_lines(&log);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains(&"x".repeat(ARGUMENT_CHARS)));
+        assert!(!lines[0].contains(&"x".repeat(ARGUMENT_CHARS + 1)));
+        assert!(lines[0].contains('…'));
+        assert!(lines[0].ends_with("-> allow"));
     }
 
     #[test]

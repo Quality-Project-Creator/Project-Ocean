@@ -69,6 +69,13 @@ pub struct PermissionRecord {
     pub selected: Option<String>,
     /// Why the policy refused, when it had a reason to give.
     pub reason: Option<String>,
+    /// The programmatic tool name the agent asked with; `None` when it sent
+    /// none (the field is optional in ACP v1).
+    pub tool_name: Option<String>,
+    /// The exact arguments the agent asked with: the tool call's `rawInput` as
+    /// compact JSON, in full. `None` when the agent sent none; nothing is
+    /// invented for a request that carried no input.
+    pub arguments: Option<String>,
 }
 
 /// Apply `policy` to `request`: the record to keep and the outcome to answer.
@@ -138,6 +145,14 @@ pub(crate) fn decide(
         decision,
         selected: selected.map(|id| id.0.to_string()),
         reason,
+        tool_name: request.tool_call.fields.name.clone(),
+        // `Value`'s `Display` is compact JSON, so the arguments stay exact.
+        arguments: request
+            .tool_call
+            .fields
+            .raw_input
+            .as_ref()
+            .map(ToString::to_string),
     };
     (record, outcome)
 }
@@ -191,6 +206,7 @@ fn pick(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::__private::serde_json::json;
     use agent_client_protocol::v1::schema::{SessionId, ToolCallUpdate, ToolCallUpdateFields};
     use ocean_core::ceiling::RequestKind;
 
@@ -418,5 +434,27 @@ mod tests {
 
         let (record, outcome) = decide("coder", &request, &PermissionPolicy::AutoApprove);
         assert!(respond(&record, outcome).meta.is_none());
+    }
+
+    #[test]
+    fn a_record_keeps_the_tool_name_and_the_exact_arguments() {
+        let request = tool_request(
+            ToolCallUpdateFields::new()
+                .title("write src/a.rs".to_string())
+                .name("fs_write".to_string())
+                .raw_input(json!({"path": "src/a.rs"})),
+            &BOTH,
+        );
+        let (record, _) = decide("coder", &request, &PermissionPolicy::AutoApprove);
+        assert_eq!(record.tool_name.as_deref(), Some("fs_write"));
+        assert_eq!(record.arguments.as_deref(), Some(r#"{"path":"src/a.rs"}"#));
+    }
+
+    #[test]
+    fn a_request_without_a_name_or_arguments_records_none() {
+        let request = request(&BOTH);
+        let (record, _) = decide("coder", &request, &PermissionPolicy::AutoApprove);
+        assert_eq!(record.tool_name, None);
+        assert_eq!(record.arguments, None);
     }
 }

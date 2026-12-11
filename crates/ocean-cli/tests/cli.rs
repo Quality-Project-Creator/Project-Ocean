@@ -674,6 +674,48 @@ fn status_prints_the_persisted_parent_report_and_its_terminal_reason() {
 }
 
 #[test]
+fn status_verbose_prints_the_tool_name_and_arguments_of_a_permission() {
+    let sandbox = Sandbox::new("status-permission");
+    let root = create_project(&sandbox, "Permissions");
+    let id = "3f2a1b9c-0000-4000-8000-000000000009";
+    write_tasks(
+        &root,
+        &[task_json(
+            id,
+            "writes a file",
+            "failed",
+            "fail",
+            &["did not write"],
+        )],
+    );
+    write_session(
+        &root,
+        id,
+        &[json!({
+            "kind": "permission",
+            "agent_id": "verifier",
+            "session_id": "s1",
+            "tool_call": "write src/a.rs",
+            "tool_name": "fs_write",
+            "arguments": "{\"path\":\"src/a.rs\"}",
+            "decision": "deny",
+            "selected": "reject_once",
+            "reason": "role ceiling: verifier may not Write (tool: fs_write)",
+        })],
+    );
+
+    let quiet = stdout(&sandbox.ocean(&["status", "--project", "Permissions"]));
+    assert!(quiet.contains("writes a file"), "{quiet}");
+    assert!(!quiet.contains("permission:"), "{quiet}");
+
+    let verbose = stdout(&sandbox.ocean(&["status", "--project", "Permissions", "--verbose"]));
+    assert!(verbose.contains("permission: fs_write"), "{verbose}");
+    assert!(verbose.contains(r#"{"path":"src/a.rs"}"#), "{verbose}");
+    assert!(verbose.contains("-> deny"), "{verbose}");
+    assert!(verbose.contains("role ceiling"), "{verbose}");
+}
+
+#[test]
 fn run_prints_the_parent_report_of_a_finished_task() {
     let sandbox = Sandbox::new("run-report");
     create_project(&sandbox, "Reported");

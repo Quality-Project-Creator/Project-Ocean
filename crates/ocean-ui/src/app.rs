@@ -15,8 +15,8 @@ use uuid::Uuid;
 use crate::bridge::{Bridge, Message, Update};
 use crate::forms::{create_project_in_index, project_agent, set_project_agent, AgentForm};
 use crate::state::{
-    healthy_groups, needs_you, permission_rows, reason_label, report_lines, report_reason,
-    role_label, run_label, state_label, verdict_text, Board, OUTPUT_TAIL,
+    argument_text, healthy_groups, needs_you, permission_rows, reason_label, report_lines,
+    report_reason, role_label, run_label, state_label, verdict_text, Board, OUTPUT_TAIL,
 };
 use crate::text_field::TextField;
 
@@ -53,6 +53,8 @@ pub struct OceanApp {
     show_all: bool,
     /// Tasks whose steps list is open.
     open_steps: HashSet<Uuid>,
+    /// Permission rows showing their full arguments, by task and row index.
+    open_permissions: HashSet<(Uuid, usize)>,
     /// One answer input per parked task.
     answers: HashMap<Uuid, Entity<TextField>>,
 }
@@ -94,6 +96,7 @@ impl OceanApp {
             agent_description: cx.new(|cx| TextField::new("说明", cx)),
             show_all: false,
             open_steps: HashSet::new(),
+            open_permissions: HashSet::new(),
             answers: HashMap::new(),
         }
     }
@@ -233,6 +236,13 @@ impl OceanApp {
     fn toggle_steps(&mut self, task_id: Uuid, cx: &mut Context<Self>) {
         if !self.open_steps.remove(&task_id) {
             self.open_steps.insert(task_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_permission(&mut self, task_id: Uuid, index: usize, cx: &mut Context<Self>) {
+        if !self.open_permissions.remove(&(task_id, index)) {
+            self.open_permissions.insert((task_id, index));
         }
         cx.notify();
     }
@@ -490,7 +500,7 @@ impl OceanApp {
             ))
             .child(expanded)
             .child(self.lease_list())
-            .child(self.permission_list())
+            .child(self.permission_list(cx))
             .child(self.error_list());
         div().flex_1().h_full().child(
             div()
@@ -727,9 +737,10 @@ impl OceanApp {
         block
     }
 
-    /// Every permission decision the tasks' session logs recorded, with the
-    /// reason a refusal carried back to the agent.
-    fn permission_list(&self) -> Div {
+    /// Every permission decision the tasks' session logs recorded: the tool the
+    /// agent named, the exact arguments it asked with (cut until the row is
+    /// expanded), the answer and the reason a refusal carried back.
+    fn permission_list(&self, cx: &mut Context<Self>) -> Div {
         let mut list = div().flex().flex_col().gap_1();
         if self
             .board
@@ -740,7 +751,7 @@ impl OceanApp {
             list = list.child(div().text_xs().text_color(rgb(MUTED)).child("没有权限请求"));
         }
         for task in &self.board.tasks {
-            for row in self.board.permissions(task.id) {
+            for (index, row) in self.board.permissions(task.id).iter().enumerate() {
                 let decision = if row.decision == "deny" {
                     "拒绝"
                 } else {
@@ -756,6 +767,31 @@ impl OceanApp {
                             self.board.task_title(task.id),
                             row.tool_call
                         )));
+                if let Some(name) = &row.tool_name {
+                    line = line.child(div().text_xs().child(format!("工具：{name}")));
+                }
+                let task_id = task.id;
+                let expanded = self.open_permissions.contains(&(task_id, index));
+                if let Some(arguments) = argument_text(row, expanded) {
+                    let cut = Some(arguments.as_str()) != row.arguments.as_deref();
+                    line = line.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("参数：{arguments}")),
+                    );
+                    if cut || expanded {
+                        line = line.child(button(
+                            if expanded {
+                                "收起参数"
+                            } else {
+                                "展开参数"
+                            },
+                            cx,
+                            move |app, _window, cx| app.toggle_permission(task_id, index, cx),
+                        ));
+                    }
+                }
                 if let Some(reason) = &row.reason {
                     line = line.child(
                         div()

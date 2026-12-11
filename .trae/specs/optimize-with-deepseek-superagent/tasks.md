@@ -50,16 +50,22 @@
   - [x] SubTask 7.2: 漂移测试纳入同一门禁（`prompts::tests::the_templates_agree_with_the_contract_tokens`）
   - [x] SubTask 7.3: 本地 `./scripts/verify.sh` 全绿（元断言观测 312 个测试）
 
-- [ ] Task 8: 文档、提交推送与 CI 全绿
-  - [ ] SubTask 8.1: Tier A 索引同步（`AGENTS.md`、六个 crate 的 `INDEX.md`）与 `README.md`（新行为、DeepSeek 归属、tucano 仅思路借鉴、预算与漂移守卫）
-  - [ ] SubTask 8.2: 提交到 `trae/agent-deepseek-superagent` 并推送
-  - [ ] SubTask 8.3: 创建 PR（base 为 `trae/agent-ASBP2p`，只含本次增量）
-  - [ ] SubTask 8.4: 观察 CI；任何 job 失败则定位修复、重新提交推送，直至全部全绿
+- [x] Task 8: 文档、提交推送与 CI 全绿
+  - [x] SubTask 8.1: Tier A 索引同步（`AGENTS.md`、六个 crate 的 `INDEX.md`）与 `README.md`（新行为、DeepSeek 归属、tucano 仅思路借鉴、预算与漂移守卫）
+  - [x] SubTask 8.2: 提交到 `trae/agent-deepseek-superagent` 并推送
+  - [x] SubTask 8.3: 创建 PR（base 为 `trae/agent-ASBP2p`，只含本次增量）
+  - [x] SubTask 8.4: 观察 CI；任何 job 失败则定位修复、重新提交推送，直至全部全绿
 
 - [x] Task 9: Attention 恢复的持久化播种（Task 6 暴露的缺口）
   - [x] SubTask 9.1: `Orchestrator::answer()` 在内存任务为空时从 `ProjectStore` 载入持久化任务；只恢复被回答的那一个任务（单任务执行），不受其它未完成任务或未满足依赖影响；结束后持久化 `tasks.json`
   - [x] SubTask 9.2: 移除 `ocean-cli` 与 `ocean-ui` 里"重放持久化快照 + 守卫"的绕过实现，改为调用新行为
   - [x] SubTask 9.3: 测试：全新进程回答被停放的任务并完成；其它未完成任务保持原状；活跃 run 中回答仍走重新排队；CLI `ocean answer` 在存在其它未完成任务时可用
+
+- [x] Task 10: 权限请求展示精确参数（验收 FAIL 项）
+  - [x] SubTask 10.1: 查清 ACP SDK 权限请求里可用的工具名与参数来源（权限请求的 `tool_call` 自带 `name` 与 `rawInput`，无需 `session/update` 回退）
+  - [x] SubTask 10.2: `PermissionRecord` 增加工具名与参数（原始输入）字段并填充；保持拒绝理由与既有行为不变
+  - [x] SubTask 10.3: UI 权限行展示工具名与参数（超长截断、可展开）；CLI 在 `--verbose` 下打印；测试覆盖提取与渲染
+  - [x] SubTask 10.4: 编排器 `log_permissions` 把 `tool_name` 与 `arguments` 写入任务会话日志；脚本化权限 agent 补发 `name` 与 `rawInput`，端到端验证 UI/CLI 能读到参数
 
 # Task Dependencies
 - Task 0 是所有任务的前置（基线与分支）

@@ -74,14 +74,15 @@ pub struct Step {
 }
 
 /// One answered permission request, as the task's session log recorded it.
-///
-/// ponytail: the ACP layer records the tool call's title, not the raw arguments
-/// the agent asked with, so the exact arguments are not available here; widen
-/// `PermissionRecord` and this row once they are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermissionRow {
     /// The tool call's title, or its id when the agent sent no title.
     pub tool_call: String,
+    /// The programmatic tool name the agent asked with, when it sent one.
+    pub tool_name: Option<String>,
+    /// The exact arguments the agent asked with, as JSON text and in full;
+    /// `None` when the agent sent none.
+    pub arguments: Option<String>,
     /// What the policy answered: `allow`, `deny` or `select`.
     pub decision: String,
     /// The option id sent to the agent, when one was.
@@ -375,11 +376,27 @@ pub fn permission_rows(session_log: &str) -> Vec<PermissionRow> {
         .filter(|line| json_string_field(line, "kind").as_deref() == Some("permission"))
         .map(|line| PermissionRow {
             tool_call: json_string_field(line, "tool_call").unwrap_or_default(),
+            tool_name: json_string_field(line, "tool_name"),
+            arguments: json_string_field(line, "arguments"),
             decision: json_string_field(line, "decision").unwrap_or_default(),
             selected: json_string_field(line, "selected"),
             reason: json_string_field(line, "reason"),
         })
         .collect()
+}
+
+/// Characters of one permission row's arguments shown before it is expanded.
+pub const ARGUMENT_CHARS: usize = 400;
+
+/// The arguments as the row shows them: the full text when `expanded`, else cut
+/// to [`ARGUMENT_CHARS`]. `None` when the agent sent no arguments.
+pub fn argument_text(row: &PermissionRow, expanded: bool) -> Option<String> {
+    let arguments = row.arguments.as_deref()?;
+    Some(if expanded {
+        arguments.to_string()
+    } else {
+        clip(arguments, ARGUMENT_CHARS)
+    })
 }
 
 /// The value of one top-level string field of a JSON object line, or `None`
@@ -1011,7 +1028,7 @@ mod tests {
             "\n",
             r#"{"kind":"permission","agent_id":"coder","session_id":"s1","tool_call":"write src/a.rs","decision":"allow","selected":"allow_once","reason":null}"#,
             "\n",
-            r#"{"kind":"permission","agent_id":"verifier","session_id":"s2","tool_call":"fs_write \"quoted\" \n path","decision":"deny","selected":"reject_once","reason":"role ceiling: verifier may not Write (tool: fs_write)"}"#,
+            r#"{"kind":"permission","agent_id":"verifier","session_id":"s2","tool_call":"fs_write \"quoted\" \n path","tool_name":"fs_write","arguments":"{\"path\":\"src/a.rs\"}","decision":"deny","selected":"reject_once","reason":"role ceiling: verifier may not Write (tool: fs_write)"}"#,
             "\n",
             "not json at all\n",
         );
@@ -1022,7 +1039,14 @@ mod tests {
         assert_eq!(rows[0].decision, "allow");
         assert_eq!(rows[0].selected.as_deref(), Some("allow_once"));
         assert_eq!(rows[0].reason, None);
+        assert_eq!(
+            rows[0].tool_name, None,
+            "an older entry carries no tool name"
+        );
+        assert_eq!(rows[0].arguments, None);
         assert_eq!(rows[1].tool_call, "fs_write \"quoted\" \n path");
+        assert_eq!(rows[1].tool_name.as_deref(), Some("fs_write"));
+        assert_eq!(rows[1].arguments.as_deref(), Some(r#"{"path":"src/a.rs"}"#));
         assert_eq!(rows[1].decision, "deny");
         assert_eq!(
             rows[1].reason.as_deref(),
@@ -1032,11 +1056,45 @@ mod tests {
     }
 
     #[test]
+    fn the_arguments_are_cut_until_the_row_is_expanded() {
+        let row = PermissionRow {
+            tool_call: "write src/a.rs".to_string(),
+            tool_name: Some("fs_write".to_string()),
+            arguments: Some("x".repeat(ARGUMENT_CHARS + 50)),
+            decision: "deny".to_string(),
+            selected: Some("reject_once".to_string()),
+            reason: Some("role ceiling".to_string()),
+        };
+
+        let cut = argument_text(&row, false).expect("the row has arguments");
+        assert_eq!(cut.chars().count(), ARGUMENT_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(
+            argument_text(&row, true).as_deref(),
+            row.arguments.as_deref(),
+            "the expanded row shows the whole value"
+        );
+        assert_eq!(
+            argument_text(
+                &PermissionRow {
+                    arguments: None,
+                    ..row
+                },
+                false
+            ),
+            None,
+            "a request without arguments shows none"
+        );
+    }
+
+    #[test]
     fn permissions_are_kept_per_task_and_forgotten_with_it() {
         let mut board = Board::new();
         let id = Uuid::new_v4();
         let row = PermissionRow {
             tool_call: "write src/a.rs".to_string(),
+            tool_name: None,
+            arguments: None,
             decision: "deny".to_string(),
             selected: None,
             reason: Some("role ceiling".to_string()),

@@ -225,6 +225,13 @@ fn session_entries(store: &ProjectStore, id: Uuid) -> Vec<Value> {
         .collect()
 }
 
+/// The arguments a logged permission entry recorded, parsed back from the JSON
+/// text the session log keeps them as, so key order cannot make it flaky.
+fn arguments_of(entry: &Value) -> Value {
+    serde_json::from_str(entry["arguments"].as_str().expect("arguments as JSON text"))
+        .expect("the arguments are JSON")
+}
+
 /// Every prompt one agent sent to a task, in order.
 fn prompts(store: &ProjectStore, id: Uuid, agent_id: &str) -> Vec<String> {
     session_entries(store, id)
@@ -999,6 +1006,11 @@ async fn the_verifier_ceiling_refuses_a_write_permission_request() {
         .expect("the ceiling denial is logged");
     assert_eq!(denied["agent_id"], "verifier");
     assert_eq!(denied["tool_call"], "write src/a.rs");
+    assert_eq!(denied["tool_name"], "fs_write");
+    assert_eq!(
+        arguments_of(&denied),
+        serde_json::json!({"path": "src/a.rs", "content": "hello"})
+    );
     assert_eq!(denied["selected"], "reject");
     assert!(
         denied["reason"]
@@ -1007,6 +1019,21 @@ async fn the_verifier_ceiling_refuses_a_write_permission_request() {
             .contains("verifier may not Write"),
         "{denied}"
     );
+
+    let allowed = session_entries(&fixture.store, id)
+        .into_iter()
+        .filter(|entry| entry["kind"] == "permission")
+        .find(|entry| entry["decision"] == "allow")
+        .expect("the ceiling approval is logged");
+    assert_eq!(allowed["agent_id"], "verifier");
+    assert_eq!(allowed["tool_call"], "read src/a.rs");
+    assert_eq!(allowed["tool_name"], "fs_read");
+    assert_eq!(
+        arguments_of(&allowed),
+        serde_json::json!({"path": "src/a.rs"})
+    );
+    assert_eq!(allowed["selected"], "allow");
+    assert!(allowed["reason"].is_null(), "{allowed}");
 }
 
 #[tokio::test]

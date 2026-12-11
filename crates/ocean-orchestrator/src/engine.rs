@@ -1492,18 +1492,26 @@ impl Engine {
     /// shared verifier connection does not repeat what it already reported.
     fn log_permissions(&self, id: Uuid, decisions: &[PermissionRecord], logged: usize) {
         for record in decisions.iter().skip(logged) {
-            self.log(
-                id,
-                json!({
-                    "kind": "permission",
-                    "agent_id": record.request.agent_id,
-                    "session_id": record.request.session_id,
-                    "tool_call": record.request.tool_call,
-                    "decision": decision_label(&record.decision),
-                    "selected": record.selected,
-                    "reason": record.reason,
-                }),
-            );
+            let mut entry = json!({
+                "kind": "permission",
+                "agent_id": record.request.agent_id,
+                "session_id": record.request.session_id,
+                "tool_call": record.request.tool_call,
+                "decision": decision_label(&record.decision),
+                "selected": record.selected,
+                "reason": record.reason,
+            });
+            // The UI and the CLI read the tool name and the exact arguments out
+            // of this entry; a request that carried neither keeps the old shape.
+            if let Some(entry) = entry.as_object_mut() {
+                if let Some(tool_name) = &record.tool_name {
+                    entry.insert("tool_name".to_string(), json!(tool_name));
+                }
+                if let Some(arguments) = &record.arguments {
+                    entry.insert("arguments".to_string(), json!(arguments));
+                }
+            }
+            self.log(id, entry);
         }
     }
 
