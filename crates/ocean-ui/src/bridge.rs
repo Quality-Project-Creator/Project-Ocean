@@ -25,6 +25,15 @@ pub enum Command {
         agent_id: String,
         goal: String,
     },
+    /// Answer the question a parked task is waiting on; with no live run the
+    /// orchestrator answers from the persisted snapshot.
+    Answer {
+        project: Project,
+        registry: AgentRegistry,
+        agent_id: String,
+        task_id: Uuid,
+        answer: String,
+    },
     Cancel,
 }
 
@@ -33,6 +42,8 @@ pub enum Update {
     Event(Event),
     Snapshot(RunSnapshot),
     Finished(RunSummary),
+    /// The answer was recorded and the task ran again.
+    Answered(Uuid),
     Failed(String),
 }
 
@@ -68,6 +79,24 @@ impl Bridge {
 
     pub fn cancel(&self) {
         let _ = self.commands.send(Command::Cancel);
+    }
+
+    /// Answer the question a parked task is waiting on.
+    pub fn answer(
+        &self,
+        project: Project,
+        registry: AgentRegistry,
+        agent_id: String,
+        task_id: Uuid,
+        answer: String,
+    ) {
+        let _ = self.commands.send(Command::Answer {
+            project,
+            registry,
+            agent_id,
+            task_id,
+            answer,
+        });
     }
 }
 
@@ -132,6 +161,61 @@ fn run_thread(mut commands: UnboundedReceiver<Command>, messages: UnboundedSende
                         busy.store(false, Ordering::SeqCst);
                     });
                 }
+                Command::Answer {
+                    project,
+                    registry,
+                    agent_id,
+                    task_id,
+                    answer,
+                } => {
+                    let project_id = project.id;
+                    if busy.load(Ordering::SeqCst) {
+                        let _ = messages.send(Message {
+                            project_id,
+                            update: Update::Failed("已有运行在进行中".to_string()),
+                        });
+                        continue;
+                    }
+                    busy.store(true, Ordering::SeqCst);
+                    let orchestrator = match current.clone() {
+                        Some(live) => live,
+                        None => {
+                            let store = ProjectStore::new(&project.root);
+                            let orchestrator = Orchestrator::new(
+                                project,
+                                store,
+                                registry,
+                                OrchestratorConfig::default(),
+                                AgentAssignment::single(agent_id),
+                            );
+                            current = Some(orchestrator.clone());
+                            orchestrator
+                        }
+                    };
+                    let forwarder = tokio::task::spawn_local(forward(
+                        orchestrator.subscribe(),
+                        orchestrator.clone(),
+                        messages.clone(),
+                    ));
+                    let messages = messages.clone();
+                    let busy = Arc::clone(&busy);
+                    tokio::task::spawn_local(async move {
+                        let outcome = orchestrator.answer(task_id, &answer).await;
+                        forwarder.abort();
+                        let _ = messages.send(Message {
+                            project_id,
+                            update: Update::Snapshot(orchestrator.snapshot()),
+                        });
+                        let _ = messages.send(Message {
+                            project_id,
+                            update: match outcome {
+                                Ok(()) => Update::Answered(task_id),
+                                Err(err) => Update::Failed(format!("回答失败：{err:#}")),
+                            },
+                        });
+                        busy.store(false, Ordering::SeqCst);
+                    });
+                }
                 Command::Cancel => {
                     if let Some(orchestrator) = current.clone() {
                         tokio::task::spawn_local(async move { orchestrator.cancel().await });
@@ -173,7 +257,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    use ocean_core::domain::AgentConfig;
+    use ocean_core::domain::{AgentConfig, Role, Task, TaskState};
     use ocean_core::projects::create_project;
 
     /// The whole plumbing without a window: the runtime thread starts, drives an
@@ -210,6 +294,7 @@ mod tests {
             match message.update {
                 Update::Event(_) => events += 1,
                 Update::Snapshot(_) => {}
+                Update::Answered(_) => {}
                 Update::Failed(_) => {}
                 Update::Finished(run) => {
                     summary = Some(run);
@@ -223,5 +308,67 @@ mod tests {
         let summary = summary.expect("the run must finish");
         assert_eq!(summary.tasks.len(), 1, "the fallback plan is one task");
         assert!(!summary.cancelled);
+    }
+
+    /// Without a live run the orchestrator answers from `.ocean/tasks.json`,
+    /// and the unfinished tasks of that snapshot are left alone.
+    #[tokio::test]
+    async fn answering_a_persisted_parked_task_works_while_other_tasks_are_unfinished() {
+        let root = std::env::temp_dir().join(format!("ocean-ui-bridge-answer-{}", Uuid::new_v4()));
+        let project = create_project("Bridge", &root, Vec::new()).unwrap();
+        let project_id = project.id;
+        let mut registry =
+            AgentRegistry::load(Some(root.join("agents.toml"))).expect("built-ins load");
+        registry
+            .upsert(AgentConfig::new(
+                "missing",
+                "Missing",
+                "/nonexistent/ocean-test-agent",
+            ))
+            .unwrap();
+
+        let store = ProjectStore::new(&root);
+        let other = Task::new("still queued", "do the other thing", Role::Coder);
+        let mut parked = Task::new("needs a person", "do the thing", Role::Coder);
+        parked.depends_on = vec![other.id];
+        parked.set_state(TaskState::AwaitingHuman);
+        let parked_id = parked.id;
+        store
+            .save_tasks(&[parked, other.clone()])
+            .expect("persist the snapshot");
+
+        let (bridge, mut messages) = Bridge::spawn();
+        bridge.answer(
+            project,
+            registry,
+            "missing".to_string(),
+            parked_id,
+            "use postgres".to_string(),
+        );
+
+        let mut answered = None;
+        let mut failure = None;
+        while let Ok(Some(message)) =
+            tokio::time::timeout(Duration::from_secs(60), messages.recv()).await
+        {
+            assert_eq!(message.project_id, project_id);
+            match message.update {
+                Update::Answered(id) => {
+                    answered = Some(id);
+                    break;
+                }
+                Update::Failed(reason) => failure = Some(reason),
+                _ => {}
+            }
+        }
+        let tasks = store.load_tasks().expect("tasks.json");
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert_eq!(answered, Some(parked_id), "{failure:?}");
+        assert_eq!(
+            tasks.iter().find(|task| task.id == other.id),
+            Some(&other),
+            "the unfinished task must stay as it was persisted"
+        );
     }
 }

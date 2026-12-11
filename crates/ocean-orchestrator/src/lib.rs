@@ -40,6 +40,7 @@ mod types;
 
 use std::sync::Arc;
 
+use anyhow::Result;
 use ocean_core::context::ProjectStore;
 use ocean_core::domain::{Project, Task};
 use ocean_core::events::Event;
@@ -49,8 +50,8 @@ use uuid::Uuid;
 
 use crate::engine::Engine;
 pub use crate::types::{
-    AgentAssignment, OrchestratorConfig, RunSnapshot, RunState, RunSummary, TaskReport,
-    TaskSummary, FILE_CHANGE_LIMITATIONS,
+    AgentAssignment, AttentionPolicy, OrchestratorConfig, RunSnapshot, RunState, RunSummary,
+    TaskReport, TaskSummary, FILE_CHANGE_LIMITATIONS,
 };
 
 /// The main agent. Cheap to clone; every clone drives the same run.
@@ -125,6 +126,27 @@ impl Orchestrator {
         }
     }
 
+    /// Answer the question a task parked in the Attention queue is waiting on.
+    ///
+    /// Only a task in `AwaitingHuman` accepts an answer: it is appended to that
+    /// task's session log, recorded so the next attempt's briefing carries it,
+    /// and the task goes back to `Queued`. While a run is active the scheduler
+    /// picks it up; when no run is active, that one task is executed on its own
+    /// so the answer turns into progress without restarting the run.
+    ///
+    /// A process that holds no tasks of its own answers from the persisted
+    /// snapshot: `.ocean/tasks.json` seeds the engine first, and the other
+    /// tasks of that snapshot are neither run nor rewritten.
+    pub async fn answer(&self, task_id: Uuid, answer: &str) -> Result<()> {
+        self.engine.seed()?;
+        self.engine.answer(task_id, answer)?;
+        if !self.engine.is_active() {
+            self.engine.cancel.reset();
+            self.engine.resume(task_id).await;
+        }
+        Ok(())
+    }
+
     async fn execute_tasks(&self, tasks: Vec<Task>) -> RunSummary {
         let engine = Arc::clone(&self.engine);
         engine.begin_run(tasks);
@@ -142,7 +164,7 @@ impl Orchestrator {
                 .filter(|task| task.batch == batch)
                 .map(|task| task.id)
                 .collect();
-            engine.run_batch(&ids).await;
+            engine.run_batch(&ids, true).await;
         }
         engine.finish_run().await;
         if let Some(reaper) = reaper {

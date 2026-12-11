@@ -238,6 +238,64 @@ fn a_final_reply_turn_writes_nothing_and_reports_no_completion() {
 }
 
 #[test]
+fn a_report_prompt_answers_with_a_report_block() {
+    let mut agent = Agent::spawn(None);
+    agent.initialize();
+    let session_id = agent.new_session(2);
+
+    assert_eq!(
+        agent.prompt(
+            3,
+            &session_id,
+            "MOCK:report=waiting MOCK:question=which database? MOCK:question_for=src/db.rs:42",
+        ),
+        "OCEAN_REPORT: waiting\nSUMMARY: mock agent: answered prompt 1 of this session\nQUESTION: which database?\nQUESTION_FOR: src/db.rs:42"
+    );
+
+    let failed = agent.prompt(4, &session_id, "MOCK:report=failed");
+    assert!(
+        failed.starts_with("OCEAN_REPORT: failed\nSUMMARY: "),
+        "{failed}"
+    );
+    assert!(!failed.contains("OCEAN_TASK_COMPLETE"), "{failed}");
+}
+
+#[test]
+fn a_verification_answer_ends_with_the_progress_line() {
+    let mut agent = Agent::spawn(None);
+    agent.initialize();
+    let session_id = agent.new_session(2);
+
+    let text = agent.prompt(
+        3,
+        &session_id,
+        "audit the brief\nVERDICT: <PASS|FAIL|PARTIAL>\nMOCK:verdict=FAIL MOCK:progress=no MOCK:progress_reason=drifted",
+    );
+    assert_eq!(text.matches("VERDICT:").count(), 1, "{text}");
+    assert_eq!(
+        text.lines().filter(|line| line.starts_with("- ")).count(),
+        2,
+        "{text}"
+    );
+    assert!(
+        text.ends_with("VERDICT: FAIL\nPROGRESS: no (drifted)"),
+        "{text}"
+    );
+
+    // A worker reply never carries one.
+    let worker = agent.prompt(4, &session_id, "do the work MOCK:progress=no");
+    assert!(!worker.contains("PROGRESS:"), "{worker}");
+    assert!(
+        worker
+            .lines()
+            .last()
+            .unwrap()
+            .starts_with("OCEAN_TASK_COMPLETE"),
+        "{worker}"
+    );
+}
+
+#[test]
 fn malformed_input_is_answered_and_the_agent_survives() {
     let mut agent = Agent::spawn(None);
     let stdin = agent.stdin.as_mut().expect("stdin is open");

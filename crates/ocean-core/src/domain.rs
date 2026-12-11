@@ -28,6 +28,9 @@ pub enum TaskState {
     Queued,
     Running,
     AwaitingCompletion,
+    /// A sub-agent asked a question only a person can answer; the task waits in
+    /// the Attention queue and resumes once the answer arrives.
+    AwaitingHuman,
     Verifying,
     Completed,
     Failed,
@@ -42,6 +45,20 @@ impl TaskState {
             TaskState::Completed | TaskState::Failed | TaskState::Cancelled
         )
     }
+}
+
+/// A question a sub-agent asked that only a person can answer.
+///
+/// Adapted from `deepseek-ai/dsh-superagent-prototype` (MIT), `docs/001-domain.md`:
+/// the question is a structured field of the sub-agent's report, never something
+/// read out of its prose.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Attention {
+    pub task_id: Uuid,
+    pub question: String,
+    /// Free-form pointer to what triggered the question: a task id, an event id
+    /// or a path.
+    pub question_for: Option<String>,
 }
 
 /// A unit of work dispatched to a sub-agent.
@@ -236,6 +253,7 @@ mod tests {
             (TaskState::Queued, "queued"),
             (TaskState::Running, "running"),
             (TaskState::AwaitingCompletion, "awaiting_completion"),
+            (TaskState::AwaitingHuman, "awaiting_human"),
             (TaskState::Verifying, "verifying"),
             (TaskState::Completed, "completed"),
             (TaskState::Failed, "failed"),
@@ -251,6 +269,48 @@ mod tests {
             let json = serde_json::to_string(&task).unwrap();
             assert_eq!(serde_json::from_str::<Task>(&json).unwrap(), task);
         }
+    }
+
+    #[test]
+    fn a_tasks_file_written_before_the_waiting_state_still_loads() {
+        let legacy = r#"{
+            "id": "6d3c1a5e-0b4f-4a2e-9a5f-1f0c2b3d4e5f",
+            "title": "add parser",
+            "prompt": "implement the parser",
+            "role": "coder",
+            "batch": 1,
+            "depends_on": [],
+            "write_paths": ["src/parser.rs"],
+            "state": "running",
+            "attempts": 0,
+            "max_attempts": 3,
+            "session_id": null,
+            "result": null,
+            "verification": null,
+            "created_at": "2026-01-01T00:00:00Z",
+            "updated_at": "2026-01-01T00:00:00Z"
+        }"#;
+        let task: Task = serde_json::from_str(legacy).unwrap();
+        assert_eq!(task.state, TaskState::Running);
+        assert_eq!(task.title, "add parser");
+    }
+
+    #[test]
+    fn an_attention_question_round_trips_through_json() {
+        let attention = Attention {
+            task_id: Uuid::new_v4(),
+            question: "写 src/a.rs 还是 src/b.rs？".to_string(),
+            question_for: Some("task-42".to_string()),
+        };
+        let json = serde_json::to_string(&attention).unwrap();
+        assert_eq!(serde_json::from_str::<Attention>(&json).unwrap(), attention);
+
+        let bare = Attention {
+            question_for: None,
+            ..attention
+        };
+        let json = serde_json::to_string(&bare).unwrap();
+        assert_eq!(serde_json::from_str::<Attention>(&json).unwrap(), bare);
     }
 
     #[test]
@@ -294,6 +354,8 @@ mod tests {
         assert!(TaskState::Cancelled.is_terminal());
         assert!(!TaskState::Pending.is_terminal());
         assert!(!TaskState::AwaitingCompletion.is_terminal());
+        // A task waiting for a person resumes once the answer arrives.
+        assert!(!TaskState::AwaitingHuman.is_terminal());
         assert_eq!(TaskState::default(), TaskState::Pending);
     }
 

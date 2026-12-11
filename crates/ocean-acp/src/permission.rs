@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
-    SelectedPermissionOutcome, ToolKind,
+    Meta, PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, ToolKind,
 };
 use ocean_core::ceiling::{classify_request, role_allows};
 use ocean_core::domain::Role;
@@ -69,6 +69,13 @@ pub struct PermissionRecord {
     pub selected: Option<String>,
     /// Why the policy refused, when it had a reason to give.
     pub reason: Option<String>,
+    /// The programmatic tool name the agent asked with; `None` when it sent
+    /// none (the field is optional in ACP v1).
+    pub tool_name: Option<String>,
+    /// The exact arguments the agent asked with: the tool call's `rawInput` as
+    /// compact JSON, in full. `None` when the agent sent none; nothing is
+    /// invented for a request that carried no input.
+    pub arguments: Option<String>,
 }
 
 /// Apply `policy` to `request`: the record to keep and the outcome to answer.
@@ -138,8 +145,35 @@ pub(crate) fn decide(
         decision,
         selected: selected.map(|id| id.0.to_string()),
         reason,
+        tool_name: request.tool_call.fields.name.clone(),
+        // `Value`'s `Display` is compact JSON, so the arguments stay exact.
+        arguments: request
+            .tool_call
+            .fields
+            .raw_input
+            .as_ref()
+            .map(ToString::to_string),
     };
     (record, outcome)
+}
+
+/// The `_meta` key carrying a refusal's reason to the agent. ACP v1 has no
+/// reason field on a permission response, so `_meta` is the only place for one.
+const REASON_META_KEY: &str = "ocean.permission.reason";
+
+/// The answer to send the agent: `outcome`, plus the policy's reason under
+/// [`REASON_META_KEY`] when it refused with one.
+pub(crate) fn respond(
+    record: &PermissionRecord,
+    outcome: RequestPermissionOutcome,
+) -> RequestPermissionResponse {
+    let response = RequestPermissionResponse::new(outcome);
+    let Some(reason) = &record.reason else {
+        return response;
+    };
+    let mut meta = Meta::new();
+    meta.insert(REASON_META_KEY.to_string(), reason.clone().into());
+    response.meta(meta)
 }
 
 /// The signal the ceiling classifies: the tool-call kind when the agent sent a
@@ -172,6 +206,7 @@ fn pick(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::__private::serde_json::json;
     use agent_client_protocol::v1::schema::{SessionId, ToolCallUpdate, ToolCallUpdateFields};
     use ocean_core::ceiling::RequestKind;
 
@@ -376,5 +411,50 @@ mod tests {
             assert_eq!(record.decision, expected);
             assert_eq!(record.reason, None);
         }
+    }
+
+    #[test]
+    fn a_refusal_tells_the_agent_why_and_an_approval_carries_no_reason() {
+        let request = tool_request(
+            ToolCallUpdateFields::new().name("fs_write".to_string()),
+            &BOTH,
+        );
+        let (record, outcome) = decide(
+            "verifier",
+            &request,
+            &PermissionPolicy::Ceiling(Role::Verifier),
+        );
+        let response = respond(&record, outcome);
+        let meta = response.meta.expect("the agent is told why");
+        assert_eq!(meta[REASON_META_KEY].as_str(), record.reason.as_deref());
+        assert_eq!(
+            response.outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("option-1"))
+        );
+
+        let (record, outcome) = decide("coder", &request, &PermissionPolicy::AutoApprove);
+        assert!(respond(&record, outcome).meta.is_none());
+    }
+
+    #[test]
+    fn a_record_keeps_the_tool_name_and_the_exact_arguments() {
+        let request = tool_request(
+            ToolCallUpdateFields::new()
+                .title("write src/a.rs".to_string())
+                .name("fs_write".to_string())
+                .raw_input(json!({"path": "src/a.rs"})),
+            &BOTH,
+        );
+        let (record, _) = decide("coder", &request, &PermissionPolicy::AutoApprove);
+        assert_eq!(record.tool_name.as_deref(), Some("fs_write"));
+        assert_eq!(record.arguments.as_deref(), Some(r#"{"path":"src/a.rs"}"#));
+    }
+
+    #[test]
+    fn a_request_without_a_name_or_arguments_records_none() {
+        let request = request(&BOTH);
+        let (record, _) = decide("coder", &request, &PermissionPolicy::AutoApprove);
+        assert_eq!(record.tool_name, None);
+        assert_eq!(record.arguments, None);
     }
 }

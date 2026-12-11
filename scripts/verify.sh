@@ -66,6 +66,9 @@ gate() {
 }
 
 # 测试门禁必须自己解析输出：只跑通命令不够，还要证明测试真的执行了。
+# 这一步同时跑两个守卫测试，改提示词模板或注入预算时不要绕过它们：
+#   预算守卫 crates/ocean-core/tests/budget_guard.rs（注入量相对基线增长即失败）
+#   漂移测试 crates/ocean-core/src/prompts.rs::the_templates_agree_with_the_contract_tokens
 gate_test() {
     local log="$TMP_DIR/cargo-test.log"
     local result_lines total

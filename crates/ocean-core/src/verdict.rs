@@ -173,6 +173,88 @@ pub fn is_safety_refusal(blocker: &str) -> bool {
         .any(|keyword| lowered.contains(keyword))
 }
 
+/// Label of the progress statement a verifier reply carries next to its
+/// verdict. Case-sensitive, like every protocol token.
+pub const PROGRESS_MARKER: &str = "PROGRESS";
+
+/// The reasons a verifier may give for `PROGRESS: no`.
+pub const PROGRESS_REASONS: &[&str] = &["stalled", "drifted"];
+
+/// Why a verifier judged that the audited work made no substantive progress.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressReason {
+    /// The work stopped moving.
+    Stalled,
+    /// The work moved away from the objective.
+    Drifted,
+}
+
+/// The progress statement of a verifier reply.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProgressSignal {
+    pub progressed: bool,
+    /// `None` when a `no` carried no reason the grammar recognises; the caller
+    /// decides how strict to be.
+    pub reason: Option<ProgressReason>,
+}
+
+/// Parse the one `PROGRESS:` statement of a verifier reply.
+///
+/// Grammar: `PROGRESS: yes`, `PROGRESS: no`, or `PROGRESS: no` followed by one
+/// reason (`stalled` or `drifted`, optionally bracketed) on the same line.
+/// Decoration around the line is tolerated, the marker must open the line and
+/// be followed by a colon, and both answer and reason are lowercase tokens. A
+/// reply with no statement, with two of them, or with an answer the grammar
+/// does not know yields `None`: an unreadable signal is never a pass. A
+/// `PROGRESS` line is not a verdict candidate, so it leaves [`parse_verdict`]
+/// alone.
+pub fn parse_progress(text: &str) -> Option<ProgressSignal> {
+    let mut values = text.lines().filter_map(|line| {
+        let line = strip_trailing_decoration(strip_leading_decoration(line));
+        let rest = line.strip_prefix(PROGRESS_MARKER)?;
+        let rest = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '_' | '`' | '~'));
+        Some(rest.strip_prefix(':')?.trim())
+    });
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let answer_end = value
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | '['))
+        .unwrap_or(value.len());
+    let (answer, tail) = value.split_at(answer_end);
+    match answer {
+        "yes" => Some(ProgressSignal {
+            progressed: true,
+            reason: None,
+        }),
+        "no" => Some(ProgressSignal {
+            progressed: false,
+            reason: progress_reason(tail),
+        }),
+        _ => None,
+    }
+}
+
+/// The reason a `PROGRESS: no` line carries, or `None` when the text after the
+/// answer is not one of [`PROGRESS_REASONS`].
+fn progress_reason(tail: &str) -> Option<ProgressReason> {
+    let token = tail.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '[' | ']' | '*' | '_' | '`' | '~' | '.' | ',' | ';' | ':' | '!' | '?'
+            )
+    });
+    match token {
+        "stalled" => Some(ProgressReason::Stalled),
+        "drifted" => Some(ProgressReason::Drifted),
+        _ => None,
+    }
+}
+
 /// First `max_chars` characters of `text`; shared with the brief degradation so
 /// both cut on character boundaries instead of bytes.
 pub(crate) fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -275,7 +357,9 @@ fn marker_value(text: &str, marker: &str) -> Option<String> {
     })
 }
 
-fn strip_leading_decoration(line: &str) -> &str {
+/// Shared with [`crate::report`], so a report block tolerates exactly the same
+/// decoration as the legacy markers.
+pub(crate) fn strip_leading_decoration(line: &str) -> &str {
     let mut value = line.trim_start();
     loop {
         let previous = value;
@@ -290,7 +374,7 @@ fn strip_leading_decoration(line: &str) -> &str {
     }
 }
 
-fn strip_trailing_decoration(line: &str) -> &str {
+pub(crate) fn strip_trailing_decoration(line: &str) -> &str {
     line.trim_end_matches(|c: char| {
         c.is_whitespace()
             || matches!(
@@ -597,6 +681,116 @@ mod tests {
             "cargo test times out",
         ] {
             assert!(!is_safety_refusal(blocker), "{blocker:?}");
+        }
+    }
+
+    #[test]
+    fn progress_reads_yes_and_no_with_or_without_a_reason() {
+        assert_eq!(
+            parse_progress("PROGRESS: yes"),
+            Some(ProgressSignal {
+                progressed: true,
+                reason: None
+            })
+        );
+        assert_eq!(
+            parse_progress("PROGRESS: no"),
+            Some(ProgressSignal {
+                progressed: false,
+                reason: None
+            })
+        );
+        assert_eq!(
+            parse_progress("PROGRESS: no (stalled)"),
+            Some(ProgressSignal {
+                progressed: false,
+                reason: Some(ProgressReason::Stalled)
+            })
+        );
+        assert_eq!(
+            parse_progress("PROGRESS: no drifted"),
+            Some(ProgressSignal {
+                progressed: false,
+                reason: Some(ProgressReason::Drifted)
+            })
+        );
+        for line in [
+            "  PROGRESS:no  ",
+            "> - **PROGRESS**: no (stalled)",
+            "`PROGRESS: no drifted`",
+            "PROGRESS: no (drifted).",
+        ] {
+            assert!(
+                parse_progress(line).is_some_and(|signal| !signal.progressed),
+                "{line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_progress_statement_is_no_signal() {
+        for text in [
+            "",
+            "no progress statement here",
+            // Mid-line, so the agent is only talking about the protocol.
+            "I will add a PROGRESS line next turn",
+            // A bare label states nothing.
+            "PROGRESS",
+            "PROGRESS:",
+            // Uppercase and unknown answers are not the grammar.
+            "PROGRESS: YES",
+            "PROGRESS: maybe",
+            // Two statements are ambiguous.
+            "PROGRESS: yes\nPROGRESS: no",
+        ] {
+            assert_eq!(parse_progress(text), None, "{text:?}");
+        }
+        // An unknown reason keeps the `no` and leaves the strictness to the caller.
+        assert_eq!(
+            parse_progress("PROGRESS: no (confused)"),
+            Some(ProgressSignal {
+                progressed: false,
+                reason: None
+            })
+        );
+    }
+
+    #[test]
+    fn a_progress_line_is_not_a_verdict_candidate() {
+        let text = "- src/a.rs:12 panics on empty input\nPROGRESS: no (stalled)\nVERDICT: FAIL";
+        let parsed = parse_verdict(text);
+        assert_eq!(parsed.verdict, Verdict::Fail);
+        assert!(parsed.reason.contains("PROGRESS: no (stalled)"));
+        assert_eq!(
+            parse_progress(text),
+            Some(ProgressSignal {
+                progressed: false,
+                reason: Some(ProgressReason::Stalled)
+            })
+        );
+
+        // A progress line alone states no verdict, and a verdict alone states
+        // no progress.
+        assert_eq!(parse_verdict("PROGRESS: yes").verdict, Verdict::SchemaError);
+        assert_eq!(parse_progress("VERDICT: PASS"), None);
+    }
+
+    #[test]
+    fn the_reason_constant_matches_the_enum() {
+        assert_eq!(PROGRESS_REASONS, &["stalled", "drifted"]);
+        for (token, reason) in [
+            ("stalled", ProgressReason::Stalled),
+            ("drifted", ProgressReason::Drifted),
+        ] {
+            assert_eq!(progress_reason(token), Some(reason));
+            assert_eq!(
+                serde_json::to_string(&reason).unwrap(),
+                format!("\"{token}\"")
+            );
+            assert_eq!(
+                serde_json::from_str::<ProgressReason>(&format!("\"{token}\"")).unwrap(),
+                reason
+            );
         }
     }
 }
