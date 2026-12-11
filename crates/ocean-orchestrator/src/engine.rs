@@ -7,6 +7,12 @@
 //! verification read through the strict `VERDICT:` grammar. Every layer has a
 //! breaker so a run cannot spin: identical replies, identical blockers and
 //! identical verification gaps each stop the task instead of retrying forever.
+//!
+//! A reply that carries a structured report block drives the loop instead of
+//! the legacy markers: `ready` reaches the gate, `progress` keeps probing,
+//! `blocked` goes through the blocker audit, `waiting` parks the task in the
+//! Attention queue, `failed` fails it and `dropped` ends it quietly. A block
+//! that is malformed is a protocol error that keeps the task probing.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
@@ -19,8 +25,8 @@ use std::time::{Duration, SystemTime};
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use ocean_acp::{
-    spawn, AgentConnection, AgentSession, ClientOptions, PermissionDecision, PermissionPolicy,
-    PermissionRecord,
+    spawn, AcpError, AgentConnection, AgentSession, ClientOptions, PermissionDecision,
+    PermissionPolicy, PermissionRecord, PromptOutcome,
 };
 use ocean_core::brief::{
     assert_prompt_fits, fit_brief, render_brief, Coverage, EvidenceBrief,
@@ -29,7 +35,7 @@ use ocean_core::brief::{
 use ocean_core::briefing::{render_briefing, Briefing};
 use ocean_core::context::ProjectStore;
 use ocean_core::domain::{
-    AgentConfig, Project, Role, Task, TaskResult, TaskState, VerificationResult,
+    AgentConfig, Attention, Project, Role, Task, TaskResult, TaskState, VerificationResult,
 };
 use ocean_core::events::Event;
 use ocean_core::fingerprint::{gap_fingerprint, reply_fingerprint};
@@ -41,9 +47,10 @@ use ocean_core::prompts::{
     REPEATED_REPLY_NUDGE, SCHEMA_RETRY_INSTRUCTION,
 };
 use ocean_core::registry::AgentRegistry;
+use ocean_core::report::{parse_report, ReportState};
 use ocean_core::verdict::{
-    is_safety_refusal, parse_blocked, parse_role_mismatch, parse_verdict, Verdict,
-    SCHEMA_ERROR_ISSUE,
+    is_safety_refusal, parse_blocked, parse_progress, parse_role_mismatch, parse_verdict,
+    ProgressReason, ProgressSignal, Verdict, SCHEMA_ERROR_ISSUE,
 };
 use serde_json::json;
 use tokio::sync::{broadcast, watch, Mutex as AsyncMutex};
@@ -51,8 +58,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use uuid::Uuid;
 
 use crate::types::{
-    snake, AgentAssignment, OrchestratorConfig, RunSnapshot, RunState, RunSummary, TaskReport,
-    TaskSummary,
+    snake, AgentAssignment, AttentionPolicy, OrchestratorConfig, RunSnapshot, RunState, RunSummary,
+    TaskReport, TaskSummary,
 };
 
 /// Depth of the event bus; a subscriber that falls this far behind loses the
@@ -82,6 +89,13 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 /// FNV-1a 64-bit prime.
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
+/// How many times one agent call is tried before its failure stands.
+const TRANSIENT_ATTEMPTS: u32 = 3;
+/// Wait before the first retry; it grows with every attempt.
+const TRANSIENT_BACKOFF: Duration = Duration::from_millis(100);
+/// Consecutive failures of one kind before they are reported as a system problem.
+const SYSTEM_PROBLEM_LIMIT: u32 = 3;
+
 /// What one attempt of a task ended with.
 enum Outcome {
     Completed,
@@ -89,6 +103,29 @@ enum Outcome {
     Retry,
     Cancelled,
     Failed(String),
+    /// The agent asked a question only a person can answer; the task waits in
+    /// the Attention queue.
+    AwaitingHuman(Attention),
+    /// The agent had nothing to do; the task ends quietly.
+    Dropped(String),
+}
+
+/// What a worker reply asks the host to do next.
+enum Turn {
+    /// No report block: the legacy markers decide.
+    Legacy,
+    /// Still working, or a report block the grammar could not read.
+    Progress,
+    /// Done; the final-reply gate and the verifier follow.
+    Ready,
+    /// Cannot continue; the blocker text goes through the blocker audit.
+    Blocked(String),
+    /// One concrete question only a person can answer.
+    Waiting(Attention),
+    /// The task cannot be done.
+    Failed(String),
+    /// There was nothing to do.
+    Dropped(String),
 }
 
 /// Shared cancellation flag: readable synchronously, awaitable as a future.
@@ -163,6 +200,14 @@ pub(crate) struct State {
     pub final_text: HashMap<Uuid, String>,
     /// Fingerprint of the last not-met gap set and how often it repeated.
     pub gap_streak: HashMap<Uuid, (String, u32)>,
+    /// How many verifications in a row reported no substantive progress.
+    pub no_progress_streak: HashMap<Uuid, u32>,
+    /// The question a task is waiting on, while it is in the Attention queue.
+    pub attention: HashMap<Uuid, Attention>,
+    /// What a person answered, injected into the next attempt's briefing.
+    pub answers: HashMap<Uuid, Vec<String>>,
+    /// How often the same kind of agent failure followed itself, run-wide.
+    pub failure_streak: Option<(&'static str, u32)>,
     pub reports: HashMap<Uuid, TaskReport>,
 }
 
@@ -265,6 +310,10 @@ impl Engine {
             state.changed_files.clear();
             state.final_text.clear();
             state.gap_streak.clear();
+            state.no_progress_streak.clear();
+            state.attention.clear();
+            state.answers.clear();
+            state.failure_streak = None;
             state.reports.clear();
             state.run_started_at = Some(Utc::now());
         }
@@ -319,6 +368,68 @@ impl Engine {
         self.lock().reasons.insert(id, reason.clone());
         self.log(id, json!({"kind": "cancelled", "message": reason}));
         self.set_state(id, TaskState::Cancelled);
+    }
+
+    /// Park a task in the Attention queue: the question is a structured field
+    /// of the agent's report, never something read out of its prose.
+    fn park(&self, id: Uuid, attention: Attention) {
+        self.set_state(id, TaskState::AwaitingHuman);
+        self.log(
+            id,
+            json!({
+                "kind": "attention",
+                "question": attention.question,
+                "question_for": attention.question_for,
+            }),
+        );
+        self.emit(Event::Attention {
+            task_id: id,
+            question: attention.question.clone(),
+            question_for: attention.question_for.clone(),
+        });
+        self.lock().attention.insert(id, attention);
+    }
+
+    /// The tasks a process without a run answers from: `.ocean/tasks.json`
+    /// seeds the engine when it holds no tasks of its own. An engine that
+    /// already holds tasks — a run of this process, finished or not — is left
+    /// alone.
+    pub(crate) fn seed(&self) -> Result<()> {
+        if !self.lock().tasks.is_empty() {
+            return Ok(());
+        }
+        let tasks = self
+            .store
+            .load_tasks()
+            .with_context(|| format!("cannot read {}", self.store.tasks_path().display()))?;
+        self.lock().tasks = tasks;
+        Ok(())
+    }
+
+    /// Answer the question a parked task is waiting on. Only a task in
+    /// `AwaitingHuman` accepts an answer; it goes back to `Queued`.
+    pub(crate) fn answer(&self, id: Uuid, answer: &str) -> Result<()> {
+        let task = self
+            .task(id)
+            .with_context(|| format!("task {id} is not part of this run"))?;
+        if task.state != TaskState::AwaitingHuman {
+            bail!("task {id} is not waiting for a person");
+        }
+        if answer.trim().is_empty() {
+            bail!("the answer to task {id} is empty");
+        }
+        self.log(id, json!({"kind": "answer", "answer": answer}));
+        {
+            let mut state = self.lock();
+            state.attention.remove(&id);
+            state
+                .answers
+                .entry(id)
+                .or_default()
+                .push(answer.to_string());
+        }
+        self.set_state(id, TaskState::Queued);
+        Ok(())
     }
 
     fn begin_attempt(&self, id: Uuid) -> u32 {
@@ -420,6 +531,11 @@ impl Engine {
                     reason: state.reasons.get(&task.id).cloned(),
                     verdict: task.verification.as_ref().map(|verdict| verdict.verdict),
                     report: state.reports.get(&task.id).cloned(),
+                    awaiting_human: task.state == TaskState::AwaitingHuman,
+                    question: state
+                        .attention
+                        .get(&task.id)
+                        .map(|attention| attention.question.clone()),
                 })
                 .collect(),
             started_at: state.run_started_at.unwrap_or_else(Utc::now),
@@ -495,7 +611,7 @@ impl Engine {
                 return Err("the run was cancelled".to_string());
             }
         };
-        let outcome = self.race(session.prompt(prompt)).await;
+        let outcome = self.race(self.retry(|| session.prompt(prompt))).await;
         connection.shutdown().await;
         match outcome {
             Some(Ok(outcome)) => Ok(outcome.text),
@@ -539,13 +655,17 @@ impl Engine {
     // ----- scheduling ------------------------------------------------------
 
     /// Run one batch: keep starting every task whose dependencies completed
-    /// until nothing is left to start and nothing is in flight.
-    pub(crate) async fn run_batch(self: &Arc<Self>, ids: &[Uuid]) {
+    /// until nothing is left to start and nothing is in flight. `gated` is
+    /// false for the single task an answer resumed: a person asked for it, so
+    /// it runs whatever the rest of the snapshot looks like.
+    pub(crate) async fn run_batch(self: &Arc<Self>, ids: &[Uuid], gated: bool) {
         let mut in_flight: HashSet<Uuid> = HashSet::new();
         let mut running = JoinSet::new();
         while !self.cancel.is_cancelled() {
-            self.fail_blocked(ids, &in_flight);
-            for id in self.ready(ids, &in_flight) {
+            if gated {
+                self.fail_blocked(ids, &in_flight);
+            }
+            for id in self.ready(ids, &in_flight, gated) {
                 if running.len() >= self.config.concurrency.max(1) {
                     break;
                 }
@@ -584,7 +704,7 @@ impl Engine {
     /// Tasks of this batch that may start now.
     // ponytail: quadratic in the task count; plans are tens of tasks, index by
     // id if that ever changes.
-    fn ready(&self, ids: &[Uuid], in_flight: &HashSet<Uuid>) -> Vec<Uuid> {
+    fn ready(&self, ids: &[Uuid], in_flight: &HashSet<Uuid>, gated: bool) -> Vec<Uuid> {
         let state = self.lock();
         let completed: HashSet<Uuid> = state
             .tasks
@@ -597,7 +717,9 @@ impl Engine {
             .filter(|id| !in_flight.contains(id))
             .filter_map(|id| state.tasks.iter().find(|task| task.id == id))
             .filter(|task| !task.state.is_terminal())
-            .filter(|task| task.depends_on.iter().all(|id| completed.contains(id)))
+            // A parked task waits for a person; the run never re-runs it.
+            .filter(|task| task.state != TaskState::AwaitingHuman)
+            .filter(|task| !gated || task.depends_on.iter().all(|id| completed.contains(id)))
             .map(|task| task.id)
             .collect()
     }
@@ -633,7 +755,8 @@ impl Engine {
         }
     }
 
-    /// Mark whatever never reached a terminal state and close the run.
+    /// Mark whatever never reached a terminal state and close the run. A task
+    /// parked in the Attention queue stays parked: only a person moves it.
     pub(crate) async fn finish_run(&self) {
         let cancelled = self.cancel.is_cancelled();
         let unfinished: Vec<(Uuid, String)> = {
@@ -642,6 +765,7 @@ impl Engine {
                 .tasks
                 .iter()
                 .filter(|task| !task.state.is_terminal())
+                .filter(|task| task.state != TaskState::AwaitingHuman)
                 .map(|task| {
                     let unmet: Vec<&str> = task
                         .depends_on
@@ -729,7 +853,11 @@ impl Engine {
         if held {
             self.emit(Event::LockReleased { task_id: id });
         }
-        let outcome = if self.cancel.is_cancelled() && !matches!(outcome, Outcome::Completed) {
+        let outcome = if self.cancel.is_cancelled()
+            && !matches!(
+                outcome,
+                Outcome::Completed | Outcome::AwaitingHuman(_) | Outcome::Dropped(_)
+            ) {
             Outcome::Cancelled
         } else {
             outcome
@@ -739,10 +867,36 @@ impl Engine {
             Outcome::Retry => self.set_state(id, TaskState::Queued),
             Outcome::Cancelled => self.cancel_task(id, "the run was cancelled"),
             Outcome::Failed(reason) => self.fail(id, reason),
+            Outcome::AwaitingHuman(attention) => self.park(id, attention),
+            // A dropped task ends quietly: terminal, with no error event.
+            Outcome::Dropped(reason) => self.cancel_task(id, format!("dropped: {reason}")),
         }
         if self.task(id).is_some_and(|task| task.state.is_terminal()) {
             self.emit_report(id);
         }
+    }
+
+    /// Run one answered task on its own, outside a run, so a person gets
+    /// progress without restarting the run. Every other task stays as it is.
+    pub(crate) async fn resume(self: &Arc<Self>, id: Uuid) {
+        self.set_run(RunState::Running);
+        let reaper = self.spawn_reaper();
+        self.run_batch(&[id], false).await;
+        if let Some(reaper) = reaper {
+            reaper.abort();
+        }
+        if let Some(connection) = self.verifier.lock().await.take() {
+            connection.shutdown().await;
+        }
+        // The snapshot the answered task leaves behind is what `ocean status`
+        // and the next process read.
+        self.save(None);
+        self.set_run(RunState::Idle);
+    }
+
+    /// `true` while a run is planning or executing.
+    pub(crate) fn is_active(&self) -> bool {
+        matches!(*self.run.borrow(), RunState::Planning | RunState::Running)
     }
 
     async fn acquire(&self, task: &Task) -> Result<WriteLease> {
@@ -808,7 +962,7 @@ impl Engine {
                 .read_verdict(task, agent_id, session, &prompt, attempt)
                 .await
             {
-                Ok(verdict) => {
+                Ok((verdict, _)) => {
                     self.lock().final_text.insert(task.id, verdict.raw.clone());
                     if verdict.verdict == Verdict::Pass {
                         Outcome::Completed
@@ -841,10 +995,17 @@ impl Engine {
         let mut last_blocker: Option<String> = None;
         let mut blocked = 0;
         loop {
+            let turn = self.read_turn(task.id, &text);
             // The blocked audit comes first: a safety refusal ends the task even
             // when the agent also claimed progress.
             let mut nudge_blocked = false;
-            if let Some(blocker) = parse_blocked(&text) {
+            let blocker = match turn {
+                Turn::Legacy => parse_blocked(&text),
+                Turn::Blocked(ref blocker) => Some(blocker.clone()),
+                // A report block wins over the legacy markers.
+                _ => None,
+            };
+            if let Some(blocker) = blocker {
                 if is_safety_refusal(&blocker) {
                     return Outcome::Failed(format!("blocked: {blocker}"));
                 }
@@ -860,8 +1021,30 @@ impl Engine {
                 blocked = 0;
             }
 
-            if reports_completion(&text) {
-                break;
+            match turn {
+                Turn::Ready => break,
+                Turn::Legacy if reports_completion(&text) => break,
+                Turn::Failed(summary) => {
+                    self.record_result(task.id, &text, false, probes);
+                    return Outcome::Failed(format!("failed: {summary}"));
+                }
+                Turn::Dropped(summary) => {
+                    self.record_result(task.id, &text, false, probes);
+                    return Outcome::Dropped(summary);
+                }
+                Turn::Waiting(attention) => match self.config.attention_policy {
+                    AttentionPolicy::Wait => {
+                        self.record_result(task.id, &text, false, probes);
+                        return Outcome::AwaitingHuman(attention);
+                    }
+                    AttentionPolicy::Fail => {
+                        return Outcome::Failed(format!("blocked: {}", attention.question));
+                    }
+                    // Unattended: the agent keeps going, as if it had reported
+                    // progress.
+                    AttentionPolicy::Continue => {}
+                },
+                Turn::Legacy | Turn::Progress | Turn::Blocked(_) => {}
             }
 
             let fingerprint = reply_fingerprint(&text);
@@ -943,13 +1126,55 @@ impl Engine {
         }
         self.set_state(task.id, TaskState::Verifying);
         match self.verify(task, &claim, &changed, attempt).await {
-            Ok(verdict) => self.after_verdict(task, &verdict, attempt),
+            Ok((verdict, progress)) => self.after_verdict(task, &verdict, progress, attempt),
             Err(outcome) => outcome,
         }
     }
 
+    /// Read a worker reply: a report block wins over the legacy markers, a
+    /// reply without one leaves them in charge, and a block the grammar cannot
+    /// read is a protocol error that keeps the task probing.
+    fn read_turn(&self, id: Uuid, text: &str) -> Turn {
+        match parse_report(text) {
+            Ok(None) => Turn::Legacy,
+            Ok(Some(report)) => match report.state {
+                ReportState::Progress => Turn::Progress,
+                ReportState::Ready => Turn::Ready,
+                ReportState::Blocked => {
+                    Turn::Blocked(parse_blocked(text).unwrap_or(report.summary))
+                }
+                ReportState::Waiting => Turn::Waiting(Attention {
+                    task_id: id,
+                    // The grammar guarantees a question for `waiting`.
+                    question: report.question.unwrap_or_default(),
+                    question_for: report.question_for,
+                }),
+                ReportState::Failed => Turn::Failed(report.summary),
+                ReportState::Dropped => Turn::Dropped(report.summary),
+            },
+            Err(err) => {
+                self.log(
+                    id,
+                    json!({"kind": "error", "message": format!("malformed report block: {err}")}),
+                );
+                Turn::Progress
+            }
+        }
+    }
+
     /// Where a verdict that was read without an error takes the task.
-    fn after_verdict(&self, task: &Task, verdict: &VerificationResult, attempt: u32) -> Outcome {
+    fn after_verdict(
+        &self,
+        task: &Task,
+        verdict: &VerificationResult,
+        progress: Option<ProgressSignal>,
+        attempt: u32,
+    ) -> Outcome {
+        // Work that drifted from the objective is never accepted, whatever the
+        // verdict says.
+        if progress.is_some_and(|signal| signal.reason == Some(ProgressReason::Drifted)) {
+            return Outcome::Failed("drifted_from_objective".to_string());
+        }
         match verdict.verdict {
             Verdict::Pass => Outcome::Completed,
             // The verifier was asked twice and still could not answer in the
@@ -958,6 +1183,17 @@ impl Engine {
                 "the verification verdict could not be parsed after one retry: {SCHEMA_ERROR_ISSUE}"
             )),
             Verdict::Fail | Verdict::Partial => {
+                if let Some(signal) = progress {
+                    let count = if signal.progressed {
+                        0
+                    } else {
+                        self.no_progress(task.id) + 1
+                    };
+                    self.lock().no_progress_streak.insert(task.id, count);
+                    if count >= self.config.no_progress_limit {
+                        return Outcome::Failed("paused(no_substantive_progress)".to_string());
+                    }
+                }
                 let fingerprint = gap_fingerprint(&verdict.gaps);
                 let (previous, count) = self
                     .lock()
@@ -982,6 +1218,16 @@ impl Engine {
         }
     }
 
+    /// How many verifications in a row reported no substantive progress. A
+    /// missing or unreadable signal neither counts nor resets the streak.
+    fn no_progress(&self, id: Uuid) -> u32 {
+        self.lock()
+            .no_progress_streak
+            .get(&id)
+            .copied()
+            .unwrap_or_default()
+    }
+
     /// Hand a task that reported completion to the independent verifier.
     async fn verify(
         &self,
@@ -989,7 +1235,7 @@ impl Engine {
         claim: &str,
         changed_files: &[String],
         attempt: u32,
-    ) -> Result<VerificationResult, Outcome> {
+    ) -> Result<(VerificationResult, Option<ProgressSignal>), Outcome> {
         let connection = self.verifier().await?;
         let agent_id = connection.agent_id().to_string();
         let session = check(self.race(self.session(&connection, &agent_id)).await)?;
@@ -1010,6 +1256,7 @@ impl Engine {
 
     /// Prompt the verifier session once, retry it exactly once when its reply
     /// carried no parseable verdict, and record what the grammar made of it.
+    /// The progress signal comes from the reply the verdict was read from.
     async fn read_verdict(
         &self,
         task: &Task,
@@ -1017,12 +1264,13 @@ impl Engine {
         session: &AgentSession,
         prompt: &str,
         attempt: u32,
-    ) -> Result<VerificationResult, Outcome> {
+    ) -> Result<(VerificationResult, Option<ProgressSignal>), Outcome> {
         let reply = self.turn(task, agent_id, session, prompt, attempt).await?;
         if let Some(reason) = parse_role_mismatch(&reply) {
             return Err(Outcome::Failed(format!("role_mismatch: {reason}")));
         }
         let mut parsed = parse_verdict(&reply);
+        let mut progress = parse_progress(&reply);
         if parsed.verdict == Verdict::SchemaError {
             let retry = self
                 .turn(task, agent_id, session, SCHEMA_RETRY_INSTRUCTION, attempt)
@@ -1031,10 +1279,11 @@ impl Engine {
                 return Err(Outcome::Failed(format!("role_mismatch: {reason}")));
             }
             parsed = parse_verdict(&retry);
+            progress = parse_progress(&retry);
         }
         let verdict = VerificationResult::from_parsed(parsed);
         self.record_verification(task.id, &verdict);
-        Ok(verdict)
+        Ok((verdict, progress))
     }
 
     /// The run's one verifier process, started on first use.
@@ -1068,7 +1317,8 @@ impl Engine {
     }
 
     /// One prompt turn: stream the agent's chunks as events, log prompt and
-    /// reply, and give up as soon as the run is cancelled.
+    /// reply, and give up as soon as the run is cancelled. A transient failure
+    /// is tried again with a growing backoff.
     async fn turn(
         &self,
         task: &Task,
@@ -1077,40 +1327,40 @@ impl Engine {
         text: &str,
         attempt: u32,
     ) -> Result<String, Outcome> {
-        self.log(
-            task.id,
-            json!({
-                "kind": "prompt",
-                "agent_id": agent_id,
-                "session_id": session.session_id(),
-                "attempt": attempt,
-                "text": text,
-            }),
-        );
-        // Subscribed before prompting, so no chunk of this turn is missed.
-        let mut updates = session.subscribe();
-        let mut prompt = std::pin::pin!(session.prompt(text));
-        let mut closed = false;
-        let result = loop {
-            tokio::select! {
-                biased;
-                _ = self.cancel.cancelled() => break None,
-                update = updates.recv(), if !closed => match update {
-                    Some(update) => self.emit(update.to_event(task.id)),
-                    None => closed = true,
-                },
-                result = &mut prompt => break Some(result),
+        let mut tries = 0;
+        let outcome = loop {
+            self.log(
+                task.id,
+                json!({
+                    "kind": "prompt",
+                    "agent_id": agent_id,
+                    "session_id": session.session_id(),
+                    "attempt": attempt,
+                    "text": text,
+                }),
+            );
+            match self.prompt_once(task.id, session, text).await {
+                Some(Ok(outcome)) => break outcome,
+                Some(Err(error)) => {
+                    self.note_failure(&error);
+                    if !retryable(&error, tries) {
+                        return Err(Outcome::Failed(error.to_string()));
+                    }
+                    tries += 1;
+                    // The agent may still be working on the turn that failed.
+                    let _ = session.cancel().await;
+                    if self
+                        .race(tokio::time::sleep(TRANSIENT_BACKOFF * tries))
+                        .await
+                        .is_none()
+                    {
+                        return Err(Outcome::Cancelled);
+                    }
+                }
+                None => return Err(Outcome::Cancelled),
             }
         };
-        let Some(result) = result else {
-            let _ = session.cancel().await;
-            let _ = tokio::time::timeout(CANCEL_GRACE, prompt).await;
-            return Err(Outcome::Cancelled);
-        };
-        while let Ok(update) = updates.try_recv() {
-            self.emit(update.to_event(task.id));
-        }
-        let outcome = result.map_err(|err| Outcome::Failed(err.to_string()))?;
+        self.note_success();
         self.log(
             task.id,
             json!({
@@ -1125,20 +1375,107 @@ impl Engine {
         Ok(outcome.text)
     }
 
+    /// One `session/prompt` turn: stream the agent's chunks as events and give
+    /// up as soon as the run is cancelled. `None` means the run was cancelled.
+    async fn prompt_once(
+        &self,
+        task_id: Uuid,
+        session: &AgentSession,
+        text: &str,
+    ) -> Option<Result<PromptOutcome, AcpError>> {
+        // Subscribed before prompting, so no chunk of this turn is missed.
+        let mut updates = session.subscribe();
+        let mut prompt = std::pin::pin!(session.prompt(text));
+        let mut closed = false;
+        let result = loop {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => break None,
+                update = updates.recv(), if !closed => match update {
+                    Some(update) => self.emit(update.to_event(task_id)),
+                    None => closed = true,
+                },
+                result = &mut prompt => break Some(result),
+            }
+        };
+        let Some(result) = result else {
+            let _ = session.cancel().await;
+            let _ = tokio::time::timeout(CANCEL_GRACE, prompt).await;
+            return None;
+        };
+        while let Ok(update) = updates.try_recv() {
+            self.emit(update.to_event(task_id));
+        }
+        Some(result)
+    }
+
+    /// Count one failed agent call; the same kind three times in a row is
+    /// reported as a system problem, so a single hiccup stays quiet.
+    fn note_failure(&self, error: &AcpError) {
+        let count = {
+            let mut state = self.lock();
+            let count = match state.failure_streak {
+                Some((kind, count)) if kind == error.kind() => count + 1,
+                _ => 1,
+            };
+            state.failure_streak = Some((error.kind(), count));
+            count
+        };
+        if count >= SYSTEM_PROBLEM_LIMIT {
+            self.error(
+                None,
+                format!(
+                    "system problem: agent failures of kind `{}` happened {count} times in a row: {error}",
+                    error.kind()
+                ),
+            );
+        }
+    }
+
+    /// A call that worked ends the streak of failures.
+    fn note_success(&self) {
+        self.lock().failure_streak = None;
+    }
+
     // ----- agents and prompts ---------------------------------------------
 
     async fn open(&self, agent_id: &str, role: Role) -> Result<AgentConnection> {
         let config = self.agent_config(agent_id)?;
-        spawn(&config, &self.project.root, self.client_options(role))
+        self.retry(|| spawn(&config, &self.project.root, self.client_options(role)))
             .await
             .with_context(|| format!("cannot start agent `{agent_id}`"))
     }
 
     async fn session(&self, connection: &AgentConnection, agent_id: &str) -> Result<AgentSession> {
-        connection
-            .new_session(&self.project.root)
+        self.retry(|| connection.new_session(&self.project.root))
             .await
             .with_context(|| format!("agent `{agent_id}` cannot open a session"))
+    }
+
+    /// Run `call` until it succeeds, retrying a transient failure with a
+    /// growing backoff; a failure that is not transient ends the call at once.
+    async fn retry<T, F, Fut>(&self, mut call: F) -> Result<T, AcpError>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T, AcpError>>,
+    {
+        let mut tries = 0;
+        loop {
+            match call().await {
+                Ok(value) => {
+                    self.note_success();
+                    return Ok(value);
+                }
+                Err(error) => {
+                    self.note_failure(&error);
+                    if !retryable(&error, tries) {
+                        return Err(error);
+                    }
+                    tries += 1;
+                    tokio::time::sleep(TRANSIENT_BACKOFF * tries).await;
+                }
+            }
+        }
     }
 
     /// Every connection runs under the tool ceiling of the role it plays, so a
@@ -1189,8 +1526,15 @@ impl Engine {
         let project_context = self.project_context(&task.write_paths);
         let write_paths = self.relative_paths(&task.write_paths);
         let briefing = render_briefing(&self.briefing(task, &project_context));
+        // A truncated briefing is read back from the task's own session log,
+        // which holds the whole kickoff prompt.
+        let task_id = self
+            .relative(&self.store.session_path(task.id))
+            .display()
+            .to_string();
         match task.role {
             Role::Coder => coder_prompt(&CoderVars {
+                task_id,
                 title: task.title.clone(),
                 task: task.prompt.clone(),
                 write_paths,
@@ -1199,6 +1543,7 @@ impl Engine {
                 prior_issues: self.prior_issues(task.id),
             }),
             Role::Docs => docs_prompt(&DocsVars {
+                task_id,
                 title: task.title.clone(),
                 task: task.prompt.clone(),
                 write_paths,
@@ -1217,10 +1562,18 @@ impl Engine {
     /// The eight elements a child agent needs, since it inherits no context.
     fn briefing(&self, task: &Task, project_context: &str) -> Briefing {
         let gaps = self.prior_issues(task.id);
+        let mut facts = truncate(project_context, FACTS_CHARS);
+        // A resumed task does not remember what it asked, so the answers a
+        // person gave ride along with the facts.
+        for answer in self.answers(task.id) {
+            facts.push_str(&format!(
+                "\n人的回答（针对你先前的提问，必须据此推进）：{answer}"
+            ));
+        }
         Briefing {
             objective: task.title.clone(),
             why: task.prompt.clone(),
-            facts: truncate(project_context, FACTS_CHARS),
+            facts,
             ruled_out: if gaps.is_empty() {
                 String::new()
             } else {
@@ -1326,6 +1679,11 @@ impl Engine {
             .and_then(|task| task.verification.as_ref())
             .map(|verdict| verdict.gaps.clone())
             .unwrap_or_default()
+    }
+
+    /// What a person answered for this task, oldest first.
+    fn answers(&self, id: Uuid) -> Vec<String> {
+        self.lock().answers.get(&id).cloned().unwrap_or_default()
     }
 
     /// `.ocean/AGENTS.md` plus the `INDEX.md` of every directory the task may
@@ -1462,6 +1820,12 @@ fn streak(previous: Option<&str>, count: u32, fingerprint: &str) -> u32 {
     }
 }
 
+/// Whether a failed agent call may be tried again: transient trouble only, and
+/// never a launch that failed, up to [`TRANSIENT_ATTEMPTS`] tries in total.
+fn retryable(error: &AcpError, tries: u32) -> bool {
+    error.is_transient() && error.kind() != "spawn" && tries + 1 < TRANSIENT_ATTEMPTS
+}
+
 /// A follow-up probe: one continuation hint, plus the nudge the latest reply
 /// earned. It carries neither the verdict schema nor the final-reply marker, so
 /// a work turn can never be mistaken for an audit or for the gate.
@@ -1533,6 +1897,35 @@ mod tests {
         for message in [repeated, both] {
             assert!(!message.contains(ocean_core::prompts::VERDICT_SCHEMA));
             assert!(!message.contains(ocean_core::prompts::FINAL_REPLY_MARKER));
+            assert!(!message.contains(ocean_core::report::REPORT_MARKER));
+            assert!(!message.contains(ocean_core::verdict::PROGRESS_MARKER));
         }
+    }
+
+    #[test]
+    fn only_a_transient_failure_is_tried_again_and_a_failed_launch_never_is() {
+        let launch = AcpError::Spawn {
+            agent_id: "a".to_string(),
+            command: "agent".to_string(),
+            source: std::io::Error::other("connection refused"),
+        };
+        assert!(!retryable(&launch, 0), "a failed launch is never retried");
+
+        let timeout = AcpError::Timeout {
+            agent_id: "a".to_string(),
+            method: "session/prompt",
+            session_id: None,
+            timeout: Duration::from_secs(1),
+        };
+        assert!(retryable(&timeout, 0));
+        assert!(retryable(&timeout, 1));
+        assert!(!retryable(&timeout, 2), "three tries in total");
+
+        let cancelled = AcpError::Cancelled {
+            agent_id: "a".to_string(),
+            method: "session/prompt",
+            session_id: None,
+        };
+        assert!(!retryable(&cancelled, 0));
     }
 }

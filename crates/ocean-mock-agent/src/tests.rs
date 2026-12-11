@@ -12,8 +12,8 @@ use agent_client_protocol::v1::{ActiveSession, ConnectionTo, SessionMessage};
 use agent_client_protocol::{Agent, Client, ErrorCode, Result};
 
 use crate::directives::{
-    COMPLETION_MARKER, FAILING_VERDICT, PARTIAL_VERDICT, PASSING_VERDICT, REPEATED_REPLY,
-    SCHEMA_ERROR_REPLY,
+    COMPLETION_MARKER, FAILING_VERDICT, PARTIAL_VERDICT, PASSING_VERDICT, QUESTION_FOR_PREFIX,
+    QUESTION_PREFIX, REPEATED_REPLY, REPORT_PREFIX, SCHEMA_ERROR_REPLY, SUMMARY_PREFIX,
 };
 use crate::server;
 
@@ -496,6 +496,147 @@ async fn a_prompt_for_an_unknown_session_is_rejected() -> Result<()> {
             .await
             .expect_err("an unknown session must be rejected");
         assert_eq!(error.code, ErrorCode::INVALID_PARAMS);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn report_directives_answer_with_a_well_formed_report_block() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+        for (prompt, state) in [
+            ("MOCK:report=progress", "progress"),
+            ("MOCK:report=waiting", "waiting"),
+            ("MOCK:report=ready", "ready"),
+            ("MOCK:report=blocked", "blocked"),
+            ("MOCK:report=failed", "failed"),
+            ("MOCK:report=dropped", "dropped"),
+        ] {
+            session.send_prompt(prompt)?;
+            let text = session.read_to_string().await?;
+            let head = format!("{REPORT_PREFIX} {state}\n{SUMMARY_PREFIX} ");
+            assert!(text.starts_with(&head), "{prompt}: {text}");
+            assert_eq!(text.matches(REPORT_PREFIX).count(), 1, "{prompt}: {text}");
+            assert_eq!(text.matches(SUMMARY_PREFIX).count(), 1, "{prompt}: {text}");
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.starts_with(QUESTION_PREFIX))
+                    .count(),
+                usize::from(state == "waiting"),
+                "{prompt}: {text}"
+            );
+            assert_eq!(
+                reports_completion(&text),
+                state == "ready",
+                "{prompt}: {text}"
+            );
+            assert_eq!(
+                text.lines()
+                    .any(|line| line.starts_with("OCEAN_TASK_BLOCKED:")),
+                state == "blocked",
+                "{prompt}: {text}"
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_waiting_report_carries_the_scripted_question_and_its_pointer() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+        session.send_prompt(
+            "MOCK:report=waiting MOCK:question=which database? MOCK:question_for=src/db.rs:42",
+        )?;
+        let text = session.read_to_string().await?;
+        assert!(
+            text.contains(&format!("\n{QUESTION_PREFIX} which database?\n")),
+            "{text}"
+        );
+        assert!(
+            text.ends_with(&format!("\n{QUESTION_FOR_PREFIX} src/db.rs:42")),
+            "{text}"
+        );
+        assert!(!reports_completion(&text), "{text}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_dropped_report_writes_nothing() -> Result<()> {
+    let cwd = scratch_dir("dropped");
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &cwd).await?;
+        session.send_prompt("MOCK:report=dropped MOCK:write=out.txt::nope")?;
+        let text = session.read_to_string().await?;
+        assert!(text.starts_with(REPORT_PREFIX), "{text}");
+        assert!(!reports_completion(&text), "{text}");
+        Ok(())
+    })
+    .await?;
+    assert!(
+        !cwd.join("out.txt").exists(),
+        "a dropped task must not write files"
+    );
+    let _ = std::fs::remove_dir_all(&cwd);
+    Ok(())
+}
+
+#[tokio::test]
+async fn verification_answers_end_with_the_scripted_progress_line() -> Result<()> {
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+        for (directive, expected) in [
+            ("MOCK:progress=yes", "PROGRESS: yes"),
+            ("MOCK:progress=no", "PROGRESS: no (stalled)"),
+            (
+                "MOCK:progress=no MOCK:progress_reason=drifted",
+                "PROGRESS: no (drifted)",
+            ),
+        ] {
+            session.send_prompt(format!("{VERDICT_PROMPT}\n{directive}"))?;
+            let text = session.read_to_string().await?;
+            assert_eq!(
+                text,
+                format!("{PASSING_VERDICT}\n{expected}"),
+                "{directive}"
+            );
+            assert_eq!(text.matches("VERDICT:").count(), 1, "{text}");
+        }
+
+        // A worker reply never carries one.
+        session.send_prompt("do the work MOCK:progress=no")?;
+        let text = session.read_to_string().await?;
+        assert!(!text.contains("PROGRESS:"), "{text}");
+        assert!(reports_completion(&text), "{text}");
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn neither_a_verification_request_nor_a_final_reply_turn_answers_with_a_report() -> Result<()>
+{
+    with_agent(async |cx| {
+        initialized(&cx).await?;
+        let mut session = session(&cx, &any_cwd()).await?;
+
+        session.send_prompt(format!("{VERDICT_PROMPT}\nMOCK:report=ready"))?;
+        let text = session.read_to_string().await?;
+        assert_eq!(text, PASSING_VERDICT);
+        assert!(!text.contains(REPORT_PREFIX), "{text}");
+
+        session.send_prompt("OCEAN_FINAL_REPLY: write your final reply\nMOCK:report=ready")?;
+        let text = session.read_to_string().await?;
+        assert!(!text.contains(REPORT_PREFIX), "{text}");
+        assert!(!reports_completion(&text), "{text}");
         Ok(())
     })
     .await

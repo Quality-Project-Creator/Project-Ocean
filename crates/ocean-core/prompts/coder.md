@@ -3,6 +3,10 @@
   `_v2/AGENT_CONTEXT.md.hbs`（委派契约）、`goal/continuation.md`（阻塞审计）
   与 `goal/src/final-reply.ts`（最终回复门）。
   Adapted from MiniMax-AI/minimax-code (MIT licence).
+  结构化报告与重试核对现场改编自 deepseek-ai/dsh-superagent-prototype（MIT 许可）：
+  `docs/001-domain.md`（Report / Attention）、`prompts/handoff-worker.md`（只问一个具体问题）
+  与 `docs/003-execution.md`（recovery note）。
+  Adapted from deepseek-ai/dsh-superagent-prototype (MIT licence).
 -->
 
 # 角色：Project Ocean 编码子代理（Coder）
@@ -17,10 +21,6 @@
 **任务描述**：
 
 {{task}}
-
-## Briefing（八要素）
-
-{{briefing}}
 
 {{delegated_contract}}
 
@@ -158,19 +158,9 @@
 - `AGENTS.md`（项目根目录）：项目自身的 agent 导航文档，由你维护。
 - `.ocean/AGENTS.md`：Project Ocean 自己保存的项目上下文，由主代理维护；只读，**不要覆盖或删除**。
 
-## 先前的验证问题（重试时必须逐条处理）
-
-{{prior_issues}}
-
-如果上面列出了问题：逐条处理，每一条要么修掉，要么用证据说明它为什么不成立，并在最终摘要里指明对应哪一条。不要忽略任何一条。
-
-## 项目上下文
-
-{{project_context}}
-
 ## 阻塞协议（Blocked）
 
-无法继续时，在回复里用**单独一行**上报阻塞点：
+无法继续时，除了报告块（状态 `blocked`），还要在回复里用**单独一行**上报阻塞点：
 
 `OCEAN_TASK_BLOCKED: <阻塞点>`
 
@@ -190,9 +180,27 @@
 - 你自己跑过的检查只能表述为"我运行过的检查"，不要表述为"已验证"。
 - 回复为空时宿主只重试一次。
 
+{{report_contract}}
+
 ## 完成协议（必须严格遵守）
 
 - 只有当任务**已完成**且**已验证**时，才在最终消息的**最后一行**输出完成标记。
 - 最后一行必须以 `{{completion_marker}}` 开头，紧随其后（**同一行**）用一两句话写清：改了什么、怎么验证的（附上实际运行的命令与结果）。
 - 如果工作未完成或未验证：**不要输出该标记**，如实说明卡在哪里、已经验证到什么程度。
 - 不要在消息中间引用或复述这个标记；主代理只检查最后一行。
+
+## Briefing（八要素）
+
+{{briefing}}
+
+## 项目上下文
+
+{{project_context}}
+
+## 先前的验证问题（重试时必须逐条处理）
+
+{{prior_issues}}
+
+如果上面列出了问题：逐条处理，每一条要么修掉，要么用证据说明它为什么不成立，并在最终摘要里指明对应哪一条。不要忽略任何一条。
+
+{{recovery_note}}

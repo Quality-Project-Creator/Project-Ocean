@@ -475,11 +475,12 @@ impl Router {
     fn answer_permission(&self, request: &RequestPermissionRequest) -> RequestPermissionResponse {
         let (record, outcome) =
             permission::decide(&self.agent_id, request, &self.options.permission_policy);
+        let response = permission::respond(&record, outcome);
         self.permissions
             .lock()
             .expect("permission log mutex")
             .push(record);
-        RequestPermissionResponse::new(outcome)
+        response
     }
 
     /// Turn an SDK error into the typed error the orchestrator sees.

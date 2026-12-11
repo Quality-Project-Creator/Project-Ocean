@@ -2,8 +2,8 @@
 //! produce.
 //!
 //! Precedence, highest first: `echo` > role mismatch > blocked > verification
-//! verdict > final-reply turn > completion report (`repeat_reply` replaces the
-//! completion report).
+//! verdict > final-reply turn > report block > completion report
+//! (`repeat_reply` replaces the completion report).
 
 /// Project Ocean's completion marker. The orchestrator only honours it when it
 /// starts the last non-blank line of the agent's message.
@@ -17,6 +17,22 @@ pub const ROLE_MISMATCH_PREFIX: &str = "ROLE_MISMATCH:";
 
 /// Marker the orchestrator's final-reply instruction carries.
 pub const FINAL_REPLY_MARKER: &str = "OCEAN_FINAL_REPLY";
+
+/// Start of a structured sub-agent report, `OCEAN_REPORT: <state>`.
+pub const REPORT_PREFIX: &str = "OCEAN_REPORT:";
+
+/// The report's required summary line, `SUMMARY: <one line of text>`.
+pub const SUMMARY_PREFIX: &str = "SUMMARY:";
+
+/// The report's question line, `QUESTION: <one concrete question>`. Required
+/// when the state is `waiting`, forbidden otherwise.
+pub const QUESTION_PREFIX: &str = "QUESTION:";
+
+/// The report's optional pointer to what triggered the question.
+pub const QUESTION_FOR_PREFIX: &str = "QUESTION_FOR:";
+
+/// Start of the verifier's substantive-progress line.
+pub const PROGRESS_PREFIX: &str = "PROGRESS:";
 
 /// The exact schema instruction the verifier prompt and the schema-retry
 /// instruction carry. Its presence — not the words around it — is what makes a
@@ -52,6 +68,10 @@ pub const REPEATED_REPLY: &str = "mock agent: still working on the task";
 /// Blocker reported when `MOCK:blocked_first=N` is scripted without a text.
 const DEFAULT_BLOCKER: &str = "mock agent: scripted blocker";
 
+/// Question asked when `MOCK:report=waiting` is scripted without `MOCK:question=`.
+const DEFAULT_QUESTION: &str =
+    "mock agent: which environment should this change be validated against?";
+
 const PREFIX: &str = "MOCK:";
 
 /// The verdict a verification answer reports.
@@ -79,6 +99,90 @@ impl Verdict {
             Self::Pass => PASSING_VERDICT,
             Self::Fail => FAILING_VERDICT,
             Self::Partial => PARTIAL_VERDICT,
+        }
+    }
+}
+
+/// The state a structured sub-agent report carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportState {
+    Progress,
+    Waiting,
+    Ready,
+    Blocked,
+    Failed,
+    Dropped,
+}
+
+impl ReportState {
+    /// Every state the report grammar accepts, in the grammar's own order.
+    pub const ALL: [Self; 6] = [
+        Self::Progress,
+        Self::Waiting,
+        Self::Ready,
+        Self::Blocked,
+        Self::Failed,
+        Self::Dropped,
+    ];
+
+    /// Only the lowercase grammar tokens parse; anything else is not a state,
+    /// so the mock never emits one.
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|state| state.token() == text.trim())
+    }
+
+    /// The lowercase token the report line carries.
+    fn token(self) -> &'static str {
+        match self {
+            Self::Progress => "progress",
+            Self::Waiting => "waiting",
+            Self::Ready => "ready",
+            Self::Blocked => "blocked",
+            Self::Failed => "failed",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+/// The verifier's substantive-progress signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Progress {
+    Yes,
+    No,
+}
+
+impl Progress {
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "yes" => Some(Self::Yes),
+            "no" => Some(Self::No),
+            _ => None,
+        }
+    }
+}
+
+/// Why a `PROGRESS: no` signal says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressReason {
+    Stalled,
+    Drifted,
+}
+
+impl ProgressReason {
+    fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "stalled" => Some(Self::Stalled),
+            "drifted" => Some(Self::Drifted),
+            _ => None,
+        }
+    }
+
+    fn token(self) -> &'static str {
+        match self {
+            Self::Stalled => "stalled",
+            Self::Drifted => "drifted",
         }
     }
 }
@@ -121,6 +225,16 @@ pub struct Directives {
     pub empty_final_reply: bool,
     /// Answer only the first N final-reply turns with an empty message.
     pub empty_final_reply_first: Option<u32>,
+    /// Answer a worker turn with a structured report block in this state.
+    pub report: Option<ReportState>,
+    /// The one question a `waiting` report asks.
+    pub question: Option<String>,
+    /// The pointer a report's `QUESTION_FOR` line carries.
+    pub question_for: Option<String>,
+    /// Append this progress signal to a verification answer.
+    pub progress: Option<Progress>,
+    /// Why a `no` progress signal says so; `stalled` when unset.
+    pub progress_reason: Option<ProgressReason>,
 }
 
 impl Directives {
@@ -178,6 +292,23 @@ impl Directives {
             "repeat_reply" => self.repeat_reply = true,
             "empty_final_reply" => self.empty_final_reply = true,
             "empty_final_reply_first" => set_number(&mut self.empty_final_reply_first, value),
+            "report" => {
+                if let Some(state) = value.and_then(ReportState::parse) {
+                    self.report = Some(state);
+                }
+            }
+            "question" => set_text(&mut self.question, value),
+            "question_for" => set_text(&mut self.question_for, value),
+            "progress" => {
+                if let Some(progress) = value.and_then(Progress::parse) {
+                    self.progress = Some(progress);
+                }
+            }
+            "progress_reason" => {
+                if let Some(reason) = value.and_then(ProgressReason::parse) {
+                    self.progress_reason = Some(reason);
+                }
+            }
             _ => {}
         }
     }
@@ -200,6 +331,11 @@ impl Directives {
             && !self.repeat_reply
             && !self.empty_final_reply
             && self.empty_final_reply_first.is_none()
+            && self.report.is_none()
+            && self.question.is_none()
+            && self.question_for.is_none()
+            && self.progress.is_none()
+            && self.progress_reason.is_none()
     }
 }
 
@@ -215,6 +351,12 @@ fn set_text(slot: &mut Option<String>, value: Option<&str>) {
     if let Some(text) = value.map(str::trim).filter(|text| !text.is_empty()) {
         *slot = Some(text.to_string());
     }
+}
+
+/// Flattens a scripted value, so no prompt text can break the report's
+/// one-marker-per-line shape.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
 }
 
 /// Everything a prompt turn does, decided from the directives and the prompt.
@@ -247,6 +389,8 @@ pub fn turn(directives: &Directives, prompt: &str, index: u32, verdicts: u32, fi
         verdict_answer(directives, verdicts)
     } else if final_reply {
         final_summary(directives, index, finals)
+    } else if let Some(state) = directives.report {
+        report_answer(directives, state, index)
     } else if directives.repeat_reply {
         REPEATED_REPLY.to_string()
     } else {
@@ -254,8 +398,9 @@ pub fn turn(directives: &Directives, prompt: &str, index: u32, verdicts: u32, fi
     };
     Turn {
         delay_ms: directives.delay_ms,
-        // The final-reply gate forbids tool use, so it forbids scripted writes too.
-        writes: if final_reply {
+        // The final-reply gate forbids tool use, so it forbids scripted writes
+        // too, and a dropped task leaves nothing behind.
+        writes: if final_reply || directives.report == Some(ReportState::Dropped) {
             Vec::new()
         } else {
             directives.writes.clone()
@@ -308,7 +453,7 @@ fn verdict_answer(directives: &Directives, verdicts: u32) -> String {
     if directives.schema_error_first.is_some_and(|n| verdicts < n) {
         return SCHEMA_ERROR_REPLY.to_string();
     }
-    directives
+    let mut answer = directives
         .verdict
         .unwrap_or_else(|| {
             let fail = directives.fail_verification
@@ -322,7 +467,61 @@ fn verdict_answer(directives: &Directives, verdicts: u32) -> String {
             }
         })
         .answer()
-        .to_string()
+        .to_string();
+    if let Some(progress) = progress_line(directives) {
+        answer.push('\n');
+        answer.push_str(&progress);
+    }
+    answer
+}
+
+/// The progress line a scripted verification answer ends with, below the
+/// verdict line. An answer that omits the verdict statement carries none.
+fn progress_line(directives: &Directives) -> Option<String> {
+    match directives.progress? {
+        Progress::Yes => Some(format!("{PROGRESS_PREFIX} yes")),
+        Progress::No => Some(format!(
+            "{PROGRESS_PREFIX} no ({})",
+            directives
+                .progress_reason
+                .unwrap_or(ProgressReason::Stalled)
+                .token()
+        )),
+    }
+}
+
+/// The structured report a worker turn answers with.
+///
+/// The block is always well-formed: one state line, the required summary line,
+/// a question line exactly when the state is `waiting`, and the pointer line
+/// only when it was scripted. The legacy markers stay: `ready` ends with the
+/// completion marker and `blocked` carries the blocker line.
+fn report_answer(directives: &Directives, state: ReportState, index: u32) -> String {
+    let mut text = format!(
+        "{REPORT_PREFIX} {}\n{SUMMARY_PREFIX} mock agent: answered prompt {index} of this session",
+        state.token()
+    );
+    if state == ReportState::Waiting {
+        let question = directives.question.as_deref().unwrap_or(DEFAULT_QUESTION);
+        text.push_str(&format!("\n{QUESTION_PREFIX} {}", one_line(question)));
+    }
+    if let Some(pointer) = &directives.question_for {
+        text.push_str(&format!("\n{QUESTION_FOR_PREFIX} {}", one_line(pointer)));
+    }
+    match state {
+        ReportState::Ready => text.push_str(&format!(
+            "\n{COMPLETION_MARKER}: mock agent finished {index} prompt(s) of this session"
+        )),
+        ReportState::Blocked => text.push_str(&format!(
+            "\n{BLOCKED_PREFIX} {}",
+            directives.blocked.as_deref().unwrap_or(DEFAULT_BLOCKER)
+        )),
+        ReportState::Progress
+        | ReportState::Waiting
+        | ReportState::Failed
+        | ReportState::Dropped => {}
+    }
+    text
 }
 
 fn final_summary(directives: &Directives, index: u32, finals: u32) -> String {
@@ -371,7 +570,7 @@ mod tests {
     #[test]
     fn unknown_and_unparsable_directives_are_ignored() {
         let directives = Directives::parse(
-            "MOCK:wat MOCK:complete_after=soon MOCK:write=broken MOCK:verdict=MAYBE MOCK:blocked= MOCK:role_mismatch=",
+            "MOCK:wat MOCK:complete_after=soon MOCK:write=broken MOCK:verdict=MAYBE MOCK:blocked= MOCK:role_mismatch= MOCK:report=sideways MOCK:progress=maybe MOCK:progress_reason=nope MOCK:question= MOCK:question_for=",
         );
         assert!(directives.is_empty());
     }
@@ -566,5 +765,304 @@ mod tests {
         // A verdict still beats the final-reply turn.
         let verdict = Directives::parse("MOCK:verdict=FAIL");
         assert_eq!(turn(&verdict, FINAL_PROMPT, 1, 0, 1).text, FAILING_VERDICT);
+    }
+
+    #[test]
+    fn a_report_directive_parses_only_the_six_grammar_states() {
+        for state in ReportState::ALL {
+            let directives = Directives::parse(&format!("MOCK:report={}", state.token()));
+            assert_eq!(directives.report, Some(state));
+        }
+        for unknown in ["MOCK:report=READY", "MOCK:report=done", "MOCK:report="] {
+            assert_eq!(Directives::parse(unknown).report, None, "{unknown}");
+        }
+    }
+
+    #[test]
+    fn every_report_block_is_well_formed() {
+        for state in ReportState::ALL {
+            for scripted in [
+                "",
+                " MOCK:question=which one? MOCK:question_for=src/lib.rs:12",
+            ] {
+                let directives =
+                    Directives::parse(&format!("MOCK:report={}{scripted}", state.token()));
+                let text = turn(&directives, "do the work", 1, 0, 0).text;
+                assert_eq!(text.matches(REPORT_PREFIX).count(), 1, "{text}");
+                assert_eq!(text.matches(SUMMARY_PREFIX).count(), 1, "{text}");
+                let state_line = text
+                    .lines()
+                    .find(|line| line.starts_with(REPORT_PREFIX))
+                    .expect("a report state line");
+                let token = state_line.trim_start_matches(REPORT_PREFIX).trim();
+                assert!(
+                    ReportState::ALL.iter().any(|known| known.token() == token),
+                    "unknown state `{token}` in {text}"
+                );
+                let summary = text
+                    .lines()
+                    .find(|line| line.starts_with(SUMMARY_PREFIX))
+                    .expect("a summary line");
+                assert!(!summary.trim_start_matches(SUMMARY_PREFIX).trim().is_empty());
+                // A question is required exactly when the state is `waiting`, and
+                // there is never a second one.
+                let questions = text
+                    .lines()
+                    .filter(|line| line.starts_with(QUESTION_PREFIX))
+                    .count();
+                assert_eq!(
+                    questions,
+                    usize::from(state == ReportState::Waiting),
+                    "{text}"
+                );
+                assert_eq!(
+                    text.matches(QUESTION_FOR_PREFIX).count(),
+                    usize::from(scripted.contains("question_for=")),
+                    "{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_report_summary_describes_the_turn() {
+        assert_eq!(
+            turn(
+                &Directives::parse("MOCK:report=progress"),
+                "do the work",
+                3,
+                0,
+                0
+            )
+            .text,
+            "OCEAN_REPORT: progress\nSUMMARY: mock agent: answered prompt 3 of this session"
+        );
+    }
+
+    #[test]
+    fn a_waiting_report_asks_exactly_one_question() {
+        let bare = turn(
+            &Directives::parse("MOCK:report=waiting"),
+            "do the work",
+            2,
+            0,
+            0,
+        )
+        .text;
+        let question = bare
+            .lines()
+            .find(|line| line.starts_with(QUESTION_PREFIX))
+            .expect("a default question");
+        assert!(question.ends_with('?'), "{bare}");
+        assert!(!bare.contains(QUESTION_FOR_PREFIX), "{bare}");
+
+        let scripted = turn(
+            &Directives::parse(
+                "MOCK:report=waiting MOCK:question=which database? MOCK:question_for=src/db.rs:42",
+            ),
+            "do the work",
+            2,
+            0,
+            0,
+        )
+        .text;
+        assert!(
+            scripted.contains("\nQUESTION: which database?\n"),
+            "{scripted}"
+        );
+        assert!(
+            scripted.ends_with("\nQUESTION_FOR: src/db.rs:42"),
+            "{scripted}"
+        );
+
+        // A question scripted for another state is not emitted.
+        let ready = turn(
+            &Directives::parse("MOCK:report=ready MOCK:question=which database?"),
+            "do the work",
+            1,
+            0,
+            0,
+        )
+        .text;
+        assert!(!ready.contains(QUESTION_PREFIX), "{ready}");
+    }
+
+    #[test]
+    fn a_scripted_question_cannot_break_the_one_marker_per_line_shape() {
+        let directives = Directives::parse("MOCK:report=waiting MOCK:question=which\rone?");
+        let text = turn(&directives, "do the work", 1, 0, 0).text;
+        assert!(!text.contains('\r'), "{text:?}");
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with(QUESTION_PREFIX))
+                .count(),
+            1,
+            "{text:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_report_state_never_reaches_a_reply() {
+        let directives = Directives::parse("MOCK:report=sideways MOCK:question=a?");
+        let text = turn(&directives, "do the work", 1, 0, 0).text;
+        assert!(!text.contains(REPORT_PREFIX), "{text}");
+        assert!(!text.contains(QUESTION_PREFIX), "{text}");
+        assert!(
+            text.lines().last().unwrap().starts_with(COMPLETION_MARKER),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn ready_keeps_the_completion_marker_and_the_other_states_do_not() {
+        let ready = turn(
+            &Directives::parse("MOCK:report=ready"),
+            "do the work",
+            1,
+            0,
+            0,
+        )
+        .text;
+        assert!(
+            ready.lines().last().unwrap().starts_with(COMPLETION_MARKER),
+            "{ready}"
+        );
+
+        for state in [
+            ReportState::Progress,
+            ReportState::Waiting,
+            ReportState::Failed,
+            ReportState::Dropped,
+        ] {
+            let directives = Directives::parse(&format!("MOCK:report={}", state.token()));
+            let text = turn(&directives, "do the work", 1, 0, 0).text;
+            assert!(!text.contains(COMPLETION_MARKER), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_blocked_report_also_carries_the_legacy_blocked_line() {
+        let text = turn(
+            &Directives::parse("MOCK:report=blocked"),
+            "do the work",
+            1,
+            0,
+            0,
+        )
+        .text;
+        assert!(text.starts_with("OCEAN_REPORT: blocked\n"), "{text}");
+        assert!(
+            text.lines().any(|line| line.starts_with(BLOCKED_PREFIX)),
+            "{text}"
+        );
+        assert!(!text.contains(COMPLETION_MARKER), "{text}");
+        // The blocker text is reused once the blocked directive itself expired.
+        let scripted = turn(
+            &Directives::parse(
+                "MOCK:report=blocked MOCK:blocked=needs credentials MOCK:blocked_first=0",
+            ),
+            "do the work",
+            1,
+            0,
+            0,
+        )
+        .text;
+        assert!(
+            scripted.contains("OCEAN_TASK_BLOCKED: needs credentials"),
+            "{scripted}"
+        );
+    }
+
+    #[test]
+    fn a_dropped_turn_writes_nothing() {
+        let dropped = Directives::parse("MOCK:report=dropped MOCK:write=out.txt::x");
+        assert!(turn(&dropped, "do the work", 1, 0, 0).writes.is_empty());
+        let failed = Directives::parse("MOCK:report=failed MOCK:write=out.txt::x");
+        assert_eq!(turn(&failed, "do the work", 1, 0, 0).writes.len(), 1);
+    }
+
+    #[test]
+    fn a_report_block_beats_repeat_reply_and_the_completion_report() {
+        let directives =
+            Directives::parse("MOCK:report=progress MOCK:repeat_reply MOCK:complete_after=1");
+        let text = turn(&directives, "do the work", 1, 0, 0).text;
+        assert!(text.starts_with(REPORT_PREFIX), "{text}");
+        assert_ne!(text, REPEATED_REPLY);
+        assert!(!text.contains(COMPLETION_MARKER), "{text}");
+    }
+
+    #[test]
+    fn the_legacy_tiers_win_over_a_report_block() {
+        let echo = Directives::parse("MOCK:echo=scripted MOCK:report=waiting");
+        assert_eq!(turn(&echo, "do the work", 1, 0, 0).text, "scripted");
+
+        // A verification request never answers with a report block.
+        let report = Directives::parse("MOCK:report=ready");
+        let text = turn(&report, VERDICT_PROMPT, 1, 0, 0).text;
+        assert_eq!(text, PASSING_VERDICT);
+        assert!(!text.contains(REPORT_PREFIX), "{text}");
+
+        // Neither does a final-reply turn, which also writes nothing.
+        let last = turn(&report, FINAL_PROMPT, 1, 0, 1);
+        assert!(!last.text.contains(REPORT_PREFIX), "{}", last.text);
+        assert!(!last.text.contains(COMPLETION_MARKER), "{}", last.text);
+        assert!(last.writes.is_empty());
+
+        // An explicit blocker directive still answers with the single legacy line.
+        let blocked = Directives::parse("MOCK:blocked=needs credentials MOCK:report=blocked");
+        assert_eq!(
+            turn(&blocked, "do the work", 1, 0, 0).text,
+            "OCEAN_TASK_BLOCKED: needs credentials"
+        );
+    }
+
+    #[test]
+    fn a_verification_answer_ends_with_the_scripted_progress_line() {
+        for (scripted, expected) in [
+            ("MOCK:progress=yes", "PROGRESS: yes"),
+            ("MOCK:progress=no", "PROGRESS: no (stalled)"),
+            (
+                "MOCK:progress=no MOCK:progress_reason=stalled",
+                "PROGRESS: no (stalled)",
+            ),
+            (
+                "MOCK:progress=no MOCK:progress_reason=drifted",
+                "PROGRESS: no (drifted)",
+            ),
+        ] {
+            let text = turn(&Directives::parse(scripted), VERDICT_PROMPT, 1, 0, 0).text;
+            assert_eq!(text, format!("{PASSING_VERDICT}\n{expected}"), "{scripted}");
+            assert!(
+                text.lines().last().unwrap().starts_with(PROGRESS_PREFIX),
+                "{text}"
+            );
+            assert_eq!(text.matches("VERDICT:").count(), 1, "{text}");
+
+            // A failing verdict keeps its gaps above the verdict line.
+            let failing = Directives::parse(&format!("MOCK:fail_verification {scripted}"));
+            assert_eq!(
+                turn(&failing, VERDICT_PROMPT, 1, 0, 0).text,
+                format!("{FAILING_VERDICT}\n{expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_worker_reply_never_carries_a_progress_line() {
+        let directives = Directives::parse("MOCK:progress=no MOCK:progress_reason=drifted");
+        let text = turn(&directives, "do the work", 1, 0, 0).text;
+        assert!(!text.contains(PROGRESS_PREFIX), "{text}");
+        assert!(
+            text.lines().last().unwrap().starts_with(COMPLETION_MARKER),
+            "{text}"
+        );
+        // `progress=` alone does not make a prompt a verification request.
+        assert!(!answers_a_verdict(&directives, "do the work", 1));
+        // An answer that omits the verdict statement carries none either.
+        let schema = Directives::parse("MOCK:schema_error_first=1 MOCK:progress=yes");
+        assert_eq!(
+            turn(&schema, VERDICT_PROMPT, 1, 0, 0).text,
+            SCHEMA_ERROR_REPLY
+        );
     }
 }

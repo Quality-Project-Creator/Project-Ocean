@@ -33,6 +33,13 @@ pub enum Event {
         passed: bool,
         issues: Vec<String>,
     },
+    /// A question only a person can answer, raised by a task whose report state
+    /// is `waiting`. Structured fields, never inferred from agent prose.
+    Attention {
+        task_id: Uuid,
+        question: String,
+        question_for: Option<String>,
+    },
     /// The structured parent report of a task that reached a terminal state.
     /// `report` is the formatted `key: value` text the orchestrator hands to a
     /// parent agent, so `ocean-core` stays free of the orchestrator's own types.
@@ -76,6 +83,11 @@ mod tests {
                 passed: false,
                 issues: vec!["no test for empty input".to_string()],
             },
+            Event::Attention {
+                task_id,
+                question: "写 src/a.rs 还是 src/b.rs？".to_string(),
+                question_for: Some("task-42".to_string()),
+            },
             Event::ProjectUpdated {
                 project_id: Uuid::new_v4(),
             },
@@ -93,5 +105,29 @@ mod tests {
         let tagged = serde_json::to_value(&events[0]).unwrap();
         assert_eq!(tagged["type"], "task_state_changed");
         assert_eq!(tagged["state"], "running");
+
+        let attention = serde_json::to_value(&events[5]).unwrap();
+        assert_eq!(attention["type"], "attention");
+        assert_eq!(attention["question"], "写 src/a.rs 还是 src/b.rs？");
+        assert_eq!(attention["question_for"], "task-42");
+
+        // The pointer is optional: an absent one serializes as `null` and reads
+        // back as `None`.
+        let bare = Event::Attention {
+            task_id,
+            question: "which path?".to_string(),
+            question_for: None,
+        };
+        let bare = serde_json::to_value(&bare).unwrap();
+        assert_eq!(bare["type"], "attention");
+        assert!(bare["question_for"].is_null());
+        assert_eq!(
+            serde_json::from_value::<Event>(bare).unwrap(),
+            Event::Attention {
+                task_id,
+                question: "which path?".to_string(),
+                question_for: None,
+            }
+        );
     }
 }

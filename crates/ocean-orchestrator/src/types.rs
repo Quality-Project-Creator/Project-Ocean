@@ -9,6 +9,19 @@ use ocean_core::verdict::Verdict;
 use serde::Serialize;
 use uuid::Uuid;
 
+/// What the orchestrator does when a sub-agent reports `waiting`, i.e. asks a
+/// question only a person can answer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AttentionPolicy {
+    /// Park the task in the Attention queue until a person answers.
+    #[default]
+    Wait,
+    /// Fail the task as blocked right away.
+    Fail,
+    /// Keep probing, as if the agent had reported progress.
+    Continue,
+}
+
 /// Knobs of one orchestrator run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrchestratorConfig {
@@ -38,6 +51,11 @@ pub struct OrchestratorConfig {
     /// How many consecutive turns must report the same blocker before the task
     /// fails as blocked. A safety or policy refusal blocks at once.
     pub blocked_turn_limit: u32,
+    /// How many consecutive verifications may report no substantive progress
+    /// before the task fails with `paused(no_substantive_progress)`.
+    pub no_progress_limit: u32,
+    /// What to do when a sub-agent asks a question only a person can answer.
+    pub attention_policy: AttentionPolicy,
 }
 
 impl Default for OrchestratorConfig {
@@ -53,6 +71,8 @@ impl Default for OrchestratorConfig {
             repeated_not_met_limit: 5,
             repeated_reply_limit: 3,
             blocked_turn_limit: 3,
+            no_progress_limit: 2,
+            attention_policy: AttentionPolicy::Wait,
         }
     }
 }
@@ -190,6 +210,10 @@ pub struct TaskSummary {
     pub verdict: Option<Verdict>,
     /// The parent report, once the task reached a terminal state.
     pub report: Option<TaskReport>,
+    /// `true` while the task waits in the Attention queue for a person.
+    pub awaiting_human: bool,
+    /// The one question the task is waiting on, while it awaits a person.
+    pub question: Option<String>,
 }
 
 /// What a finished run produced.

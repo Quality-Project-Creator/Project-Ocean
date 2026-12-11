@@ -17,6 +17,7 @@ Status: active | Fan-in: 0（代码）| Fan-out: 0
 - 改完成标记文案 → 与 `ocean_core::prompts::COMPLETION_MARKER` 失配，编排器将永远等不到完成。
 - 改 verdict 文法（`VERDICT:` 行 + `- ` bullet）→ 与 `ocean_core` 的 `parse_verdict` 契约失配。
 - 改 blocked / `ROLE_MISMATCH` / 最终回复门文案 → 与 `parse_blocked` / `parse_role_mismatch` 及编排器最终回复门失配。
+- 改报告块行首（`OCEAN_REPORT:` / `SUMMARY:` / `QUESTION:` / `QUESTION_FOR:`）、状态集合或进展行文法 → 与 `ocean-core` 的报告 / 进展解析契约失配。
 - 新增指令 → 兼容（未知指令一律忽略）。
 
 ## Task Routing
@@ -34,22 +35,23 @@ Status: active | Fan-in: 0（代码）| Fan-out: 0
 | Export | File | Description |
 | --- | --- | --- |
 | `COMPLETION_MARKER`、`BLOCKED_PREFIX`、`ROLE_MISMATCH_PREFIX`、`FINAL_REPLY_MARKER`、`VERDICT_SCHEMA` | `src/directives.rs` | 完成标记、blocked / 角色不匹配前缀、最终回复指令标记、verdict 文法指令串 |
+| `REPORT_PREFIX`、`SUMMARY_PREFIX`、`QUESTION_PREFIX`、`QUESTION_FOR_PREFIX`、`PROGRESS_PREFIX` | `src/directives.rs` | 结构化报告块的四类行首与校验者进展行行首 |
 | `PASSING_VERDICT`、`FAILING_VERDICT`、`PARTIAL_VERDICT`、`SCHEMA_ERROR_REPLY`、`REPEATED_REPLY` | `src/directives.rs` | 三种 verdict 回答、无 verdict 行的 schema 错误回答、固定重复回复 |
-| `Verdict`、`Directives`、`Turn` | `src/directives.rs` | verdict 枚举、指令集、单回合计划（延迟 / 写文件 / 回答文本） |
+| `Verdict`、`ReportState`、`Progress`、`ProgressReason`、`Directives`、`Turn` | `src/directives.rs` | verdict 枚举、报告状态枚举、进展信号与原因、指令集、单回合计划（延迟 / 写文件 / 回答文本） |
 | `Directives::parse`、`Directives::is_empty`、`turn(directives, prompt, index, verdicts, finals)`、`answers_a_verdict(directives, prompt, index)`、`is_final_reply(prompt)` | `src/directives.rs` | 指令解析与回答生成 |
 | `agent() -> impl ConnectTo<Client>` | `src/server.rs` | ACP 服务端实现 |
 
-指令（提示文本中，前缀 `MOCK:`，到下一个 `MOCK:` 或行尾为止）：`complete_after=N`、`never_complete`、`delay_ms=MS`、`write=<相对路径>::<内容>`、`fail_verification`、`pass_verification`、`fail_verification_first=N`、`echo=<文本>`、`verdict=PASS|FAIL|PARTIAL`、`schema_error_first=N`、`blocked=<文本>`、`blocked_first=N`、`role_mismatch=<原因>`、`repeat_reply`、`empty_final_reply`、`empty_final_reply_first=N`；提示中无已知指令时回落到 `OCEAN_MOCK_DIRECTIVES`。
+指令（提示文本中，前缀 `MOCK:`，到下一个 `MOCK:` 或行尾为止）：`complete_after=N`、`never_complete`、`delay_ms=MS`、`write=<相对路径>::<内容>`、`fail_verification`、`pass_verification`、`fail_verification_first=N`、`echo=<文本>`、`verdict=PASS|FAIL|PARTIAL`、`schema_error_first=N`、`blocked=<文本>`、`blocked_first=N`、`role_mismatch=<原因>`、`repeat_reply`、`empty_final_reply`、`empty_final_reply_first=N`、`report=progress|waiting|ready|blocked|failed|dropped`、`question=<文本>`、`question_for=<指针>`、`progress=yes|no`、`progress_reason=stalled|drifted`；提示中无已知指令时回落到 `OCEAN_MOCK_DIRECTIVES`。
 
 ## Files
 
 | File | Lines | 说明 |
 | --- | --- | --- |
 | `src/main.rs` | 23 | `#[tokio::main(flavor = "current_thread")]`，把 `agent()` 接到 SDK `Stdio` |
-| `src/directives.rs` | 570 | 指令解析、回答规则、单元测试 |
+| `src/directives.rs` | 1068 | 指令解析、回答规则、单元测试 |
 | `src/server.rs` | 259 | ACP 服务端：会话表、提示计数、取消、逐行 update、写文件 |
-| `src/tests.rs` | 502 | 进程内端到端（用 SDK client 角色驱动 `agent()`） |
-| `tests/stdio.rs` | 275 | 对构建出的二进制说原始 JSON-RPC 行 |
+| `src/tests.rs` | 643 | 进程内端到端（用 SDK client 角色驱动 `agent()`） |
+| `tests/stdio.rs` | 333 | 对构建出的二进制说原始 JSON-RPC 行 |
 
 ## Dependencies (Fan-out: 0)
 
@@ -57,7 +59,9 @@ Status: active | Fan-in: 0（代码）| Fan-out: 0
 
 ## Interface Contract
 
-- 指令优先级：`echo` > 角色不匹配 > blocked > 校验 verdict > 最终回复回合 > 完成报告（`repeat_reply` 顶替完成报告这一档）。
+- 指令优先级：`echo` > 角色不匹配 > blocked > 校验 verdict > 最终回复回合 > 报告块 > 完成报告（`repeat_reply` 顶替完成报告这一档）。
+- 报告块（`report=<state>`，仅 worker 回合）：首行 `OCEAN_REPORT: <state>`，次行 `SUMMARY: mock agent: answered prompt <n> of this session`；`waiting` 必带**恰好一行** `QUESTION:`（无 `question=` 时用默认问题），其余状态不带；给了 `question_for=` 才带 `QUESTION_FOR:` 行。`ready` 末行仍发完成标记，`blocked` 另带一行 `OCEAN_TASK_BLOCKED: <文本>`（沿用 `blocked=` 文本，否则用默认阻塞文案），`failed` / `dropped` / `progress` / `waiting` 不发完成标记；`dropped` 回合**不执行** `write=`。状态只认六个小写 token，未知值按未知指令忽略，绝不产生畸形报告块；`question` / `question_for` 的换行与 `\r` 会被压成空格。校验请求与最终回复回合**永不**输出报告块。
+- 进展信号（`progress=yes|no` + `progress_reason=stalled|drifted`，缺省 `stalled`）：只追加到**校验回答**的 verdict 行之后（`PROGRESS: yes` / `PROGRESS: no (stalled)` / `PROGRESS: no (drifted)`）；worker 回答与 `schema_error_first` 的无 verdict 行回答都不带。`progress=` / `progress_reason=` / `report=` / `question=` / `question_for=` **不会**让提示变成校验请求。
 - 校验判定（**BREAKING**，旧的 `passed` + `issues` 关键词规则已删除）：提示包含**精确**串 `VERDICT: <PASS|FAIL|PARTIAL>`，或存在显式校验指令（`verdict=`、`fail_verification`、`pass_verification`、`fail_verification_first=`、`schema_error_first=`）时回 verdict；默认 PASS。刻意不用 `verify` / `audit` / `passed` / `issues` 关键词（coder 提示词本身会提到）。
 - verdict 回答形状：先理由，再**恰好一行** `VERDICT: PASS|FAIL|PARTIAL`；FAIL / PARTIAL 在 verdict 行**之上**列 `- ` bullet 缺口（固定两条，便于缺口指纹熔断测试），PASS 无缺口。`schema_error_first=N` 让本进程前 N 次校验回答完全不含 `VERDICT:` 行。verdict 解析顺序：`schema_error_first` > `verdict=` > `fail_verification` > `fail_verification_first` 门限 > 默认 PASS。
 - 显式校验指令会让**任何**提示（包括 coder 提示、以及 `OCEAN_MOCK_DIRECTIVES` 兜底）变成校验请求 —— 校验类指令只能出现在校验者提示里。
@@ -74,7 +78,7 @@ Status: active | Fan-in: 0（代码）| Fan-out: 0
 
 ## Tests
 
-- `cargo test -p ocean-mock-agent`（45 个：16 个指令单测 + 21 个进程内端到端 + 8 个 stdio）：指令解析与回答规则、三种 verdict 与缺口形状、schema 错误、判定规则正反例、最终回复门（无标记 / 不写文件 / 计数不动 / 空回复）、blocked、角色不匹配、重复回复、优先级、握手、流式、各旧指令行为、取消、未知 session、环境变量指令、畸形输入、未实现方法、干净退出。
+- `cargo test -p ocean-mock-agent`（65 个：29 个指令单测 + 26 个进程内端到端 + 10 个 stdio）：指令解析与回答规则、三种 verdict 与缺口形状、schema 错误、判定规则正反例、最终回复门（无标记 / 不写文件 / 计数不动 / 空回复）、blocked、角色不匹配、重复回复、优先级、六种报告状态与块形状、问题与来源指针、进展行（yes / stalled / drifted，worker 回答不带）、畸形报告守卫、握手、流式、各旧指令行为、取消、未知 session、环境变量指令、畸形输入、未实现方法、干净退出。
 
 - 门禁与 CI：本地与 CI 均通过 `./scripts/verify.sh` 执行（fmt → clippy → build → test → 可选 `--ui`），工作流见 `.github/workflows/ci.yml` 的 `headless` 与 `ocean-ui` 两个 job。
 

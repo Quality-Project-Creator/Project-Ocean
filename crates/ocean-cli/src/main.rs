@@ -18,7 +18,8 @@ use ocean_core::projects::{create_project, ProjectIndex};
 use ocean_core::registry::{default_user_config_path, AgentRegistry};
 use ocean_core::verdict::Verdict;
 use ocean_orchestrator::{
-    AgentAssignment, Orchestrator, OrchestratorConfig, RunState, RunSummary, TaskSummary,
+    AgentAssignment, AttentionPolicy, Orchestrator, OrchestratorConfig, RunState, RunSummary,
+    TaskSummary,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -78,6 +79,9 @@ enum Command {
     Run(RunArgs),
     /// Print the persisted task snapshot of a project; starts no agent.
     Status(StatusArgs),
+    /// Answer the question a parked task is waiting on and resume that task.
+    #[command(after_help = EPILOGUE)]
+    Answer(AnswerArgs),
 }
 
 #[derive(Subcommand)]
@@ -166,9 +170,36 @@ struct RunArgs {
     /// Do not let the verifier agent audit a task that reported completion.
     #[arg(long)]
     no_verify: bool,
-    /// Print one JSON object per line instead of text.
+    /// What to do when a sub-agent asks a question only a person can answer:
+    /// park the task (`wait`), fail it as blocked (`fail`) or keep probing
+    /// (`continue`).
+    #[arg(long, value_enum, default_value = "wait")]
+    attention: AttentionArg,
+    /// Print one JSON object per line instead of text; never filtered.
     #[arg(long)]
     json: bool,
+    /// Print every event and every task row instead of only what needs a
+    /// person.
+    #[arg(long)]
+    verbose: bool,
+}
+
+/// `--attention`, the unattended policy for a question only a person can answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum AttentionArg {
+    Wait,
+    Fail,
+    Continue,
+}
+
+impl From<AttentionArg> for AttentionPolicy {
+    fn from(arg: AttentionArg) -> Self {
+        match arg {
+            AttentionArg::Wait => AttentionPolicy::Wait,
+            AttentionArg::Fail => AttentionPolicy::Fail,
+            AttentionArg::Continue => AttentionPolicy::Continue,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -177,9 +208,53 @@ struct StatusArgs {
     /// Project root, or the name of a remembered project.
     #[arg(long, value_name = "ROOT_OR_NAME")]
     project: String,
-    /// Print JSON instead of text.
+    /// Print JSON instead of text; never filtered.
     #[arg(long)]
     json: bool,
+    /// Print every task row instead of only what needs a person.
+    #[arg(long)]
+    verbose: bool,
+}
+
+#[derive(Args)]
+#[command(after_help = EPILOGUE)]
+struct AnswerArgs {
+    /// Project root, or the name of a remembered project.
+    #[arg(long, value_name = "ROOT_OR_NAME")]
+    project: String,
+    /// Id of the task waiting in the Attention queue, as `ocean status` prints it.
+    task_id: String,
+    /// The answer.
+    text: String,
+    /// Run every role against the scripted mock agent instead of a real one.
+    #[arg(long, conflicts_with = "agent")]
+    mock: bool,
+    /// Agent id to use for every role; defaults to the project's first agent.
+    #[arg(long, value_name = "ID")]
+    agent: Option<String>,
+}
+
+/// How much of the stream reaches the terminal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Output {
+    /// One JSON object per line, never filtered.
+    Json,
+    /// Every event and every task row.
+    Verbose,
+    /// Only what needs a person; everything else is folded into counts.
+    NeedsYou,
+}
+
+impl Output {
+    fn of(json: bool, verbose: bool) -> Self {
+        if json {
+            Self::Json
+        } else if verbose {
+            Self::Verbose
+        } else {
+            Self::NeedsYou
+        }
+    }
 }
 
 #[tokio::main]
@@ -213,6 +288,7 @@ async fn dispatch(cli: Cli) -> Result<ExitCode> {
         },
         Command::Run(args) => run_goal(args).await,
         Command::Status(args) => status(args),
+        Command::Answer(args) => answer_question(args).await,
     }
 }
 
@@ -388,8 +464,9 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
         .iter()
         .map(|task| Detail::of_persisted(&store, task))
         .collect();
+    let output = Output::of(args.json, args.verbose);
 
-    if args.json {
+    if output == Output::Json {
         let tasks: Vec<Value> = tasks
             .iter()
             .zip(&details)
@@ -397,6 +474,8 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
                 let mut value = serde_json::to_value(task)?;
                 value["reason"] = json!(detail.reason);
                 value["report"] = json!(detail.report);
+                value["question"] = json!(detail.question);
+                value["question_for"] = json!(detail.question_for);
                 Ok(value)
             })
             .collect::<Result<_>>()?;
@@ -415,8 +494,17 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
     );
     if tasks.is_empty() {
         outln!("no tasks yet: run `ocean run --project <ROOT_OR_NAME> --goal <TEXT>`");
+        return Ok(ExitCode::SUCCESS);
     }
+    let shown = |task: &Task, detail: &Detail| {
+        output == Output::Verbose || shows_by_default(task.state, detail.reason.as_deref())
+    };
+    let mut folded = Vec::new();
     for (task, detail) in tasks.iter().zip(&details) {
+        if !shown(task, detail) {
+            folded.push(task.state);
+            continue;
+        }
         row(
             &task.id.to_string(),
             &snake(&task.role),
@@ -427,32 +515,44 @@ fn status(args: StatusArgs) -> Result<ExitCode> {
             detail,
         );
     }
+    if output == Output::NeedsYou {
+        let waiting = tasks.iter().filter(|task| needs_you(task.state)).count();
+        outln!("  {}", counts_line(folded.into_iter(), waiting));
+    }
     Ok(ExitCode::SUCCESS)
 }
 
-/// What a task row shows besides its snapshot fields: the verifier's verdict,
-/// why the task ended and the parent report it handed back.
+/// What a task row shows besides its snapshot fields: the question it waits on,
+/// the verifier's verdict, why the task ended and the parent report it handed
+/// back.
 struct Detail {
     verdict: Option<&'static str>,
     reason: Option<String>,
     report: Option<String>,
+    question: Option<String>,
+    question_for: Option<String>,
 }
 
 impl Detail {
-    /// A finished run knows all three first-hand.
+    /// A finished run knows all of it first-hand, except the pointer to what
+    /// triggered a question, which only the Attention event carries.
     fn of_summary(task: &TaskSummary) -> Self {
         Self {
             verdict: task.verdict.map(verdict_label),
             reason: task.reason.clone(),
             report: task.report.as_ref().map(|report| report.format()),
+            question: task.question.clone(),
+            question_for: None,
         }
     }
 
     /// A persisted task keeps only its verification in `tasks.json`; the
-    /// terminal reason and the report survive in the session log the
-    /// orchestrator appended to, so no live orchestrator is needed.
+    /// terminal reason, the report and the question it waits on survive in the
+    /// session log the orchestrator appended to, so no live orchestrator is
+    /// needed.
     fn of_persisted(store: &ProjectStore, task: &Task) -> Self {
         let report = persisted_report(store, task);
+        let (question, question_for) = persisted_question(store, task).unzip();
         Self {
             verdict: task
                 .verification
@@ -464,8 +564,39 @@ impl Detail {
                 .map(str::to_string)
                 .or_else(|| reason_of(task)),
             report,
+            question,
+            question_for: question_for.flatten(),
         }
     }
+}
+
+/// The question a parked task is waiting on, read back from its session log:
+/// the last `attention` entry, unless an `answer` came after it. `None` for a
+/// task that is not parked, so a stale entry never asks a question again.
+fn persisted_question(store: &ProjectStore, task: &Task) -> Option<(String, Option<String>)> {
+    if task.state != TaskState::AwaitingHuman {
+        return None;
+    }
+    let raw = std::fs::read_to_string(store.session_path(task.id)).ok()?;
+    let mut current = None;
+    for entry in raw
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+    {
+        match entry["kind"].as_str() {
+            Some("attention") => {
+                current = entry["question"].as_str().map(|question| {
+                    (
+                        question.to_string(),
+                        entry["question_for"].as_str().map(str::to_string),
+                    )
+                });
+            }
+            Some("answer") => current = None,
+            _ => {}
+        }
+    }
+    current
 }
 
 /// Why a persisted task did not pass, derived from its verification: `gaps`
@@ -524,33 +655,18 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
     }
     let mut project = resolve_project(&args.project)?;
     let registry = AgentRegistry::load(None).context("cannot load the agent registry")?;
-
-    let assignment = if args.mock {
-        let mut agent = AgentConfig::new("mock", "Ocean mock agent", mock_agent_command()?);
-        agent.description = "scripted ACP test double, selected by --mock".to_string();
-        // First, so it wins over a project agent that happens to use the id.
-        project.agents.insert(0, agent);
-        AgentAssignment::single("mock")
-    } else if let Some(id) = &args.agent {
-        let known =
-            project.agents.iter().any(|agent| agent.id == *id) || registry.get(id).is_some();
-        if !known {
-            bail!("unknown agent `{id}`: it is configured neither in the project nor in the registry (`ocean agents list`)");
-        }
-        AgentAssignment::single(id.clone())
-    } else {
-        AgentAssignment::for_project(&project)
-            .context("the project has no agent configured: pass --agent <ID> or --mock")?
-    };
+    let assignment = assignment(&mut project, &registry, args.mock, args.agent.as_deref())?;
+    let output = Output::of(args.json, args.verbose);
 
     let config = OrchestratorConfig {
         concurrency: args.concurrency,
         probe_interval: Duration::from_millis(args.probe_interval_ms),
         max_probes: args.max_probes,
         verify: !args.no_verify,
+        attention_policy: args.attention.into(),
         ..OrchestratorConfig::default()
     };
-    if !args.json {
+    if output != Output::Json {
         outln!(
             "project `{}` at {}, agent {}, concurrency {}, verify {}",
             project.name,
@@ -575,7 +691,7 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
         tokio::select! {
             joined = &mut runner => break joined.context("the run task panicked")?,
             event = events.recv(), if open => match event {
-                Ok(event) => print_event(&orchestrator, &event, args.json)?,
+                Ok(event) => print_event(&orchestrator, &event, output)?,
                 Err(broadcast::error::RecvError::Lagged(missed)) => {
                     eprintln!("ocean: {missed} event(s) dropped, the stream is too slow");
                 }
@@ -601,10 +717,10 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
         }
     };
     while let Ok(event) = events.try_recv() {
-        print_event(&orchestrator, &event, args.json)?;
+        print_event(&orchestrator, &event, output)?;
     }
 
-    print_summary(&summary, args.json)?;
+    print_summary(&summary, output)?;
     let unfinished = summary
         .tasks
         .iter()
@@ -625,9 +741,12 @@ async fn run_goal(args: RunArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn print_event(orchestrator: &Orchestrator, event: &Event, as_json: bool) -> Result<()> {
-    if as_json {
+fn print_event(orchestrator: &Orchestrator, event: &Event, output: Output) -> Result<()> {
+    if output == Output::Json {
         outln!("{}", serde_json::to_string(event)?);
+        return Ok(());
+    }
+    if output == Output::NeedsYou && !needs_a_person(event) {
         return Ok(());
     }
     match event {
@@ -680,6 +799,18 @@ fn print_event(orchestrator: &Orchestrator, event: &Event, as_json: bool) -> Res
                 outln!("    issue: {issue}");
             }
         }
+        Event::Attention {
+            task_id,
+            question,
+            question_for,
+        } => {
+            // The full id, because `ocean answer` takes it.
+            outln!("[task {task_id}] needs you: {question}");
+            if let Some(pointer) = question_for {
+                outln!("    about: {pointer}");
+            }
+            outln!("    answer: ocean answer --project <ROOT_OR_NAME> {task_id} \"<TEXT>\"");
+        }
         Event::TaskReport { task_id, report } => {
             outln!("[task {}] parent report:", short(&task_id.to_string()));
             for line in report.lines() {
@@ -695,8 +826,20 @@ fn print_event(orchestrator: &Orchestrator, event: &Event, as_json: bool) -> Res
     Ok(())
 }
 
-fn print_summary(summary: &RunSummary, as_json: bool) -> Result<()> {
-    if as_json {
+/// Whether the default view shows an event: a question only a person can
+/// answer, a failure, or the report of a task that did not complete, which is
+/// where `dropped: …` shows up.
+fn needs_a_person(event: &Event) -> bool {
+    match event {
+        Event::Attention { .. } | Event::Error { .. } => true,
+        Event::TaskStateChanged { state, .. } => *state == TaskState::Failed,
+        Event::TaskReport { report, .. } => !report.starts_with("run_status: completed"),
+        _ => false,
+    }
+}
+
+fn print_summary(summary: &RunSummary, output: Output) -> Result<()> {
+    if output == Output::Json {
         let mut value = serde_json::to_value(summary)?;
         value["type"] = json!("summary");
         outln!("{}", serde_json::to_string(&value)?);
@@ -708,7 +851,12 @@ fn print_summary(summary: &RunSummary, as_json: bool) -> Result<()> {
         summary.tasks.len(),
         summary.cancelled
     );
+    let mut folded = Vec::new();
     for task in &summary.tasks {
+        if output != Output::Verbose && !shows_by_default(task.state, task.reason.as_deref()) {
+            folded.push(task.state);
+            continue;
+        }
         row(
             &task.id.to_string(),
             &snake(&task.role),
@@ -719,10 +867,172 @@ fn print_summary(summary: &RunSummary, as_json: bool) -> Result<()> {
             &Detail::of_summary(task),
         );
     }
+    if output == Output::NeedsYou {
+        let waiting = summary
+            .tasks
+            .iter()
+            .filter(|task| needs_you(task.state))
+            .count();
+        outln!("  {}", counts_line(folded.into_iter(), waiting));
+    }
     Ok(())
 }
 
+// ----- answer --------------------------------------------------------------
+
+async fn answer_question(args: AnswerArgs) -> Result<ExitCode> {
+    if args.text.trim().is_empty() {
+        bail!("the answer must not be empty");
+    }
+    let mut project = resolve_project(&args.project)?;
+    let registry = AgentRegistry::load(None).context("cannot load the agent registry")?;
+    let assignment = assignment(&mut project, &registry, args.mock, args.agent.as_deref())?;
+    let store = ProjectStore::new(&project.root);
+    let tasks = store
+        .load_tasks()
+        .with_context(|| format!("cannot read {}", store.tasks_path().display()))?;
+    let parked = tasks
+        .iter()
+        .find(|task| task.id.to_string() == args.task_id.trim())
+        .with_context(|| {
+            format!(
+                "`{}` is not the id of a task in project `{}`: `ocean status --project {}` lists them",
+                args.task_id, project.name, args.project
+            )
+        })?;
+    if parked.state != TaskState::AwaitingHuman {
+        bail!(
+            "task {} is not waiting for a person (state: {})",
+            parked.id,
+            snake(&parked.state)
+        );
+    }
+    let id = parked.id;
+    let question = persisted_question(&store, parked).map(|(question, _)| question);
+    outln!(
+        "answering task {id}: {}",
+        question
+            .as_deref()
+            .unwrap_or("its question is no longer in the session log")
+    );
+
+    let orchestrator = Orchestrator::new(
+        project,
+        store,
+        registry,
+        OrchestratorConfig::default(),
+        assignment,
+    );
+
+    let mut events = orchestrator.subscribe();
+    let mut runner = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        let text = args.text.clone();
+        async move { orchestrator.answer(id, &text).await }
+    });
+    let mut open = true;
+    loop {
+        tokio::select! {
+            joined = &mut runner => {
+                joined.context("the answer task panicked")??;
+                break;
+            }
+            event = events.recv(), if open => match event {
+                Ok(event) => print_event(&orchestrator, &event, Output::NeedsYou)?,
+                Err(broadcast::error::RecvError::Lagged(missed)) => {
+                    eprintln!("ocean: {missed} event(s) dropped, the stream is too slow");
+                }
+                Err(broadcast::error::RecvError::Closed) => open = false,
+            },
+        }
+    }
+    while let Ok(event) = events.try_recv() {
+        print_event(&orchestrator, &event, Output::NeedsYou)?;
+    }
+
+    let state = orchestrator
+        .snapshot()
+        .tasks
+        .iter()
+        .find(|task| task.id == id)
+        .map(|task| task.state)
+        .with_context(|| format!("task {id} vanished from the run"))?;
+    outln!("task {id} is now {}", snake(&state));
+    if state != TaskState::Completed {
+        eprintln!("ocean: task {id} did not complete ({})", snake(&state));
+        return Ok(ExitCode::FAILURE);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 // ----- shared --------------------------------------------------------------
+
+/// Which agent plays every role: the mock, an explicit id, or the project's own
+/// first agent.
+fn assignment(
+    project: &mut Project,
+    registry: &AgentRegistry,
+    mock: bool,
+    agent: Option<&str>,
+) -> Result<AgentAssignment> {
+    if mock {
+        let mut agent = AgentConfig::new("mock", "Ocean mock agent", mock_agent_command()?);
+        agent.description = "scripted ACP test double, selected by --mock".to_string();
+        // First, so it wins over a project agent that happens to use the id.
+        project.agents.insert(0, agent);
+        return Ok(AgentAssignment::single("mock"));
+    }
+    if let Some(id) = agent {
+        let known = project.agents.iter().any(|agent| agent.id == id) || registry.get(id).is_some();
+        if !known {
+            bail!("unknown agent `{id}`: it is configured neither in the project nor in the registry (`ocean agents list`)");
+        }
+        return Ok(AgentAssignment::single(id.to_string()));
+    }
+    AgentAssignment::for_project(project)
+        .context("the project has no agent configured: pass --agent <ID> or --mock")
+}
+
+/// Whether a task needs a person before anything can go on: it is parked in
+/// the Attention queue, or it failed, which is also how a blocked task ends.
+fn needs_you(state: TaskState) -> bool {
+    matches!(state, TaskState::AwaitingHuman | TaskState::Failed)
+}
+
+/// Whether the default view shows a task row: what needs a person, plus the
+/// quietly dropped tasks, whose `dropped: …` reason must stay visible.
+fn shows_by_default(state: TaskState, reason: Option<&str>) -> bool {
+    needs_you(state) || reason.is_some_and(|reason| reason.starts_with("dropped:"))
+}
+
+/// `12 running, 5 completed, 1 needs you`: every state the default view folded
+/// away, in lifecycle order, then what needs a person. Only states that are
+/// always folded away are counted here; `shows_by_default` keeps the rest out.
+fn counts_line(folded: impl Iterator<Item = TaskState>, waiting: usize) -> String {
+    const ORDER: [TaskState; 7] = [
+        TaskState::Pending,
+        TaskState::Queued,
+        TaskState::Running,
+        TaskState::AwaitingCompletion,
+        TaskState::Verifying,
+        TaskState::Completed,
+        TaskState::Cancelled,
+    ];
+    let mut counts = [0usize; ORDER.len()];
+    for state in folded {
+        if let Some(index) = ORDER.iter().position(|known| *known == state) {
+            counts[index] += 1;
+        }
+    }
+    let mut parts: Vec<String> = ORDER
+        .iter()
+        .zip(counts)
+        .filter(|(_, count)| *count > 0)
+        .map(|(state, count)| format!("{count} {}", snake(state)))
+        .collect();
+    parts.push(format!("{waiting} needs you"));
+    parts.join(", ")
+}
 
 /// A project root (a directory holding `.ocean/project.json`) or the name of a
 /// remembered project. The returned root is always absolute, as ACP requires.
@@ -791,6 +1101,14 @@ fn row(id: &str, role: &str, batch: u32, attempts: u32, state: &str, title: &str
         attempts,
         state
     );
+    if let Some(question) = &detail.question {
+        outln!("           question: {question}");
+        if let Some(pointer) = &detail.question_for {
+            outln!("           about: {pointer}");
+        }
+        // The full id, because `ocean answer` takes it.
+        outln!("           answer: ocean answer --project <ROOT_OR_NAME> {id} \"<TEXT>\"");
+    }
     if let Some(verdict) = detail.verdict {
         outln!("           verdict: {verdict}");
     }
@@ -912,5 +1230,111 @@ mod tests {
             report_reason("run_status: completed\nerror_message: \n"),
             None
         );
+    }
+
+    #[test]
+    fn the_default_view_shows_what_needs_a_person_and_the_dropped_tasks() {
+        assert!(needs_you(TaskState::AwaitingHuman));
+        assert!(
+            needs_you(TaskState::Failed),
+            "a blocked task ends as failed"
+        );
+        assert!(!needs_you(TaskState::Completed));
+
+        assert!(shows_by_default(
+            TaskState::Failed,
+            Some("blocked: no credentials")
+        ));
+        assert!(shows_by_default(
+            TaskState::Cancelled,
+            Some("dropped: nothing to do")
+        ));
+        assert!(!shows_by_default(
+            TaskState::Cancelled,
+            Some("the run was cancelled")
+        ));
+        assert!(!shows_by_default(TaskState::Running, None));
+    }
+
+    #[test]
+    fn counts_fold_every_hidden_state_and_end_with_what_needs_you() {
+        let folded = [TaskState::Running, TaskState::Completed, TaskState::Running].into_iter();
+        assert_eq!(
+            counts_line(folded, 1),
+            "2 running, 1 completed, 1 needs you"
+        );
+        assert_eq!(counts_line(std::iter::empty(), 0), "0 needs you");
+    }
+
+    #[test]
+    fn an_event_needs_a_person_only_when_it_asks_or_fails() {
+        let id = Task::new("t", "p", Role::Coder).id;
+        assert!(needs_a_person(&Event::Attention {
+            task_id: id,
+            question: "which database?".to_string(),
+            question_for: None,
+        }));
+        assert!(needs_a_person(&Event::Error {
+            task_id: Some(id),
+            message: "boom".to_string(),
+        }));
+        assert!(needs_a_person(&Event::TaskStateChanged {
+            task_id: id,
+            state: TaskState::Failed,
+        }));
+        assert!(needs_a_person(&Event::TaskReport {
+            task_id: id,
+            report: "run_status: cancelled\nerror_message: dropped: nothing to do\n".to_string(),
+        }));
+        assert!(!needs_a_person(&Event::TaskStateChanged {
+            task_id: id,
+            state: TaskState::Running,
+        }));
+        assert!(!needs_a_person(&Event::TaskReport {
+            task_id: id,
+            report: "run_status: completed\n".to_string(),
+        }));
+        assert!(!needs_a_person(&Event::AgentOutput {
+            task_id: id,
+            agent_id: "coder".to_string(),
+            chunk: "working".to_string(),
+        }));
+    }
+
+    #[test]
+    fn the_attention_policy_defaults_to_wait_and_maps_to_the_orchestrator() {
+        let cli = Cli::try_parse_from(["ocean", "run", "--project", "p", "--goal", "g"])
+            .expect("a run without --attention parses");
+        let Command::Run(args) = cli.command else {
+            panic!("a run");
+        };
+        assert_eq!(args.attention, AttentionArg::Wait);
+        assert!(!args.verbose);
+
+        assert_eq!(
+            AttentionPolicy::from(AttentionArg::Wait),
+            AttentionPolicy::Wait
+        );
+        assert_eq!(
+            AttentionPolicy::from(AttentionArg::Fail),
+            AttentionPolicy::Fail
+        );
+        assert_eq!(
+            AttentionPolicy::from(AttentionArg::Continue),
+            AttentionPolicy::Continue
+        );
+    }
+
+    #[test]
+    fn the_help_screens_name_the_attention_policy_and_the_answer_command() {
+        let Err(run) = Cli::try_parse_from(["ocean", "run", "--help"]) else {
+            panic!("--help is not a run");
+        };
+        assert!(run.to_string().contains("--attention"), "{run}");
+
+        let Err(top) = Cli::try_parse_from(["ocean", "--help"]) else {
+            panic!("--help is not a command");
+        };
+        assert!(top.to_string().contains("answer"), "{top}");
     }
 }

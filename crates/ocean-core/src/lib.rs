@@ -7,6 +7,7 @@
 
 pub mod brief;
 pub mod briefing;
+pub mod budget;
 pub mod ceiling;
 pub mod context;
 pub mod domain;
@@ -16,4 +17,5 @@ pub mod lock;
 pub mod projects;
 pub mod prompts;
 pub mod registry;
+pub mod report;
 pub mod verdict;

@@ -14,7 +14,9 @@
 //! Every message the orchestrator sends on top of a template lives here too,
 //! next to the constants the mock agent keys on, so the wording and the
 //! protocol tokens cannot drift apart. The delegated-task contract and the
-//! prompt prose are adapted from `MiniMax-AI/minimax-code` (MIT).
+//! prompt prose are adapted from `MiniMax-AI/minimax-code` (MIT); the report
+//! contract and the recovery note are adapted from
+//! `deepseek-ai/dsh-superagent-prototype` (MIT).
 
 use std::collections::BTreeMap;
 
@@ -22,6 +24,7 @@ use anyhow::{bail, Result};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
+use crate::budget::{clamp_block, MAX_BRIEFING_CHARS, MAX_CONTEXT_BLOCK_CHARS};
 use crate::domain::{Role, VerificationResult};
 use crate::verdict::parse_verdict;
 
@@ -72,6 +75,53 @@ pub const SCHEMA_RETRY_INSTRUCTION: &str = "上一条回复里没有可解析的
 /// Adapted from `MiniMax-AI/minimax-code` (MIT),
 /// `packages/agent-modules/goal/src/final-reply.ts`.
 pub const FINAL_REPLY_INSTRUCTION: &str = "OCEAN_FINAL_REPLY: 你的完成上报已被接受。本回合不得再调用任何工具（此后每一次工具调用都会被拒绝）。现在写一条最终回复：说明做成了什么、每个交付文件在哪里、不明显时怎么用。宿主在这条回复之后才做校验，所以不要声称校验已通过，也不要声称结果已被验证或已被确认；你自己跑过的检查只能表述为“我运行过的检查”，不要表述为“已验证”。";
+
+/// The structured report every worker prompt documents, injected into the coder
+/// and docs templates so the two cannot drift apart.
+///
+/// Adapted from `deepseek-ai/dsh-superagent-prototype` (MIT), `docs/001-domain.md`
+/// (Report / Attention) and `prompts/handoff-worker.md` (one concrete question).
+pub const REPORT_CONTRACT: &str = "\
+## 结构化报告（必须严格遵守）
+
+每条回复都要带一个报告块，四个标记各占一行（允许普通 Markdown 装饰）；状态为 `ready` 时，完成标记仍然是最后一行，报告块写在它上面：
+
+```
+OCEAN_REPORT: <state>
+SUMMARY: <one line of text>
+QUESTION: <exactly one concrete question>
+QUESTION_FOR: <pointer to what triggered the question>
+```
+
+- `state` 只能是 `progress`、`waiting`、`ready`、`blocked`、`failed`、`dropped` 之一（小写）。
+- `SUMMARY` 必填：一行文字，宿主会截断到 600 字符。
+- `QUESTION` 只在 `waiting` 时出现，并且必须是**恰好一个**具体问题；其它状态下禁止出现。
+- `QUESTION_FOR` 可选：指向触发这个问题的来源（任务 id、文件路径或会话记录），让问题回到它该去的地方。
+- 状态语义：
+  - `progress`：还在做，宿主会继续追问。
+  - `waiting`：你被一个只有人能回答的问题卡住——问恰好一个具体问题，并用 `QUESTION_FOR` 给出它的来源；宿主会把问题放进待人回答的队列。能自己决定就不要用它。
+  - `ready`：工作已完成且自检通过——同时保留完成协议：最后一行仍然必须以完成标记开头。
+  - `blocked`：因为非人的原因无法推进——同时用单独一行 `OCEAN_TASK_BLOCKED: <阻塞点>` 上报，让既有的阻塞审计继续生效。
+  - `failed`：这个任务无法完成。
+  - `dropped`：无事可做——安静结束，不输出完成标记。
+- 报告块写错就是协议错误：未知状态、两条报告行、两个问题、不是 `waiting` 却带问题、`waiting` 却没有问题、`SUMMARY` 为空，都会被宿主拒收。
+- 报告块优先于旧的完成标记与阻塞标记；没有报告块时宿主才回退到旧标记。
+- 宿主发来「最终回复」指令的那一回合不要再写报告块。
+- 如果这个任务根本不属于你的角色，用单独一行 `ROLE_MISMATCH: <原因>` 上报，不要勉强去做。";
+
+/// Injected at the end of a worker prompt, so a retry never repeats an outside
+/// action blind.
+///
+/// Adapted from `deepseek-ai/dsh-superagent-prototype` (MIT),
+/// `docs/003-execution.md`: "check its directory, git history and GitHub before
+/// repeating any outside action".
+pub const RECOVERY_NOTE: &str = "\
+## 重试时先核对现场
+
+在重复任何外部动作之前，先重新检查当前目录、git 历史与已经产出的产物，确认上一次到底做到了哪里，再决定下一步；不要重复提交、重复发消息，也不要重复创建已经存在的东西。";
+
+/// Where a truncated project-context block can be read in full.
+const CONTEXT_READ_POINTER: &str = ".ocean/AGENTS.md 与相关模块目录的 INDEX.md";
 
 /// One sentence appended to every follow-up probe, so the fixed contract is
 /// injected once in the kickoff message instead of every turn.
@@ -126,6 +176,8 @@ pub struct OrchestratorVars {
 /// Variables of [`coder_prompt`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CoderVars {
+    /// Id of the task this prompt belongs to; a truncated briefing points at it.
+    pub task_id: String,
     pub title: String,
     pub task: String,
     /// Paths the agent may write, relative to the project root.
@@ -155,6 +207,8 @@ pub struct VerifierVars {
 /// Variables of [`docs_prompt`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DocsVars {
+    /// Id of the task this prompt belongs to; a truncated briefing points at it.
+    pub task_id: String,
     pub title: String,
     pub task: String,
     pub write_paths: Vec<String>,
@@ -184,20 +238,26 @@ pub fn coder_prompt(vars: &CoderVars) -> Result<String> {
         "write_paths".to_string(),
         write_paths_block(&vars.write_paths),
     );
-    map.insert("briefing".to_string(), briefing_block(&vars.briefing));
     map.insert(
         "delegated_contract".to_string(),
         DELEGATED_TASK_CONTRACT.to_string(),
+    );
+    map.insert("report_contract".to_string(), REPORT_CONTRACT.to_string());
+    map.insert(
+        "completion_marker".to_string(),
+        COMPLETION_MARKER.to_string(),
+    );
+    // The injected blocks come last, so the fixed template stays a stable prefix.
+    map.insert(
+        "briefing".to_string(),
+        briefing_block(&vars.briefing, &vars.task_id),
     );
     map.insert(
         "project_context".to_string(),
         context_block(&vars.project_context),
     );
     map.insert("prior_issues".to_string(), issues_block(&vars.prior_issues));
-    map.insert(
-        "completion_marker".to_string(),
-        COMPLETION_MARKER.to_string(),
-    );
+    map.insert("recovery_note".to_string(), RECOVERY_NOTE.to_string());
     render(CODER_TEMPLATE, &map)
 }
 
@@ -210,7 +270,6 @@ pub fn verifier_prompt(vars: &VerifierVars) -> Result<String> {
         "write_paths".to_string(),
         write_paths_block(&vars.write_paths),
     );
-    map.insert("brief".to_string(), brief_block(&vars.brief));
     map.insert(
         "delegated_contract".to_string(),
         DELEGATED_TASK_CONTRACT.to_string(),
@@ -219,6 +278,7 @@ pub fn verifier_prompt(vars: &VerifierVars) -> Result<String> {
         "project_context".to_string(),
         context_block(&vars.project_context),
     );
+    map.insert("brief".to_string(), brief_block(&vars.brief));
     render(VERIFIER_TEMPLATE, &map)
 }
 
@@ -231,37 +291,46 @@ pub fn docs_prompt(vars: &DocsVars) -> Result<String> {
         "write_paths".to_string(),
         write_paths_block(&vars.write_paths),
     );
-    map.insert("briefing".to_string(), briefing_block(&vars.briefing));
     map.insert(
         "delegated_contract".to_string(),
         DELEGATED_TASK_CONTRACT.to_string(),
+    );
+    map.insert("report_contract".to_string(), REPORT_CONTRACT.to_string());
+    map.insert(
+        "completion_marker".to_string(),
+        COMPLETION_MARKER.to_string(),
+    );
+    map.insert(
+        "briefing".to_string(),
+        briefing_block(&vars.briefing, &vars.task_id),
     );
     map.insert(
         "project_context".to_string(),
         context_block(&vars.project_context),
     );
-    map.insert(
-        "completion_marker".to_string(),
-        COMPLETION_MARKER.to_string(),
-    );
+    map.insert("recovery_note".to_string(), RECOVERY_NOTE.to_string());
     render(DOCS_TEMPLATE, &map)
 }
 
+/// The project context as it may be injected: clamped to its budget, with a
+/// read pointer when anything was cut.
 fn context_block(context: &str) -> String {
     let trimmed = context.trim();
     if trimmed.is_empty() {
         "（项目上下文为空：先阅读项目根目录的 `AGENTS.md` 与相关模块的 `INDEX.md`。）".to_string()
     } else {
-        trimmed.to_string()
+        clamp_block(trimmed, MAX_CONTEXT_BLOCK_CHARS, Some(CONTEXT_READ_POINTER)).text
     }
 }
 
-fn briefing_block(briefing: &str) -> String {
+/// The briefing as it may be injected: clamped to its budget, with the task id
+/// as the read pointer when anything was cut.
+fn briefing_block(briefing: &str, task_id: &str) -> String {
     let trimmed = briefing.trim();
     if trimmed.is_empty() {
         "（未提供：以上面的任务描述与写路径为准。）".to_string()
     } else {
-        trimmed.to_string()
+        clamp_block(trimmed, MAX_BRIEFING_CHARS, Some(task_id)).text
     }
 }
 
@@ -467,13 +536,45 @@ fn balanced_end(bytes: &[u8], start: usize, open: u8, close: u8) -> Option<usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::verdict::{Verdict, NO_REASON_GAP};
+    use crate::budget::contract_tokens;
+    use crate::verdict::{Verdict, NO_REASON_GAP, PROGRESS_MARKER, PROGRESS_REASONS};
 
     fn vars(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
             .iter()
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect()
+    }
+
+    /// The two worker prompts, rendered with the vars the host passes.
+    fn worker_prompts() -> [(&'static str, String); 2] {
+        [
+            (
+                "coder",
+                coder_prompt(&CoderVars {
+                    task_id: "task-1".to_string(),
+                    title: "add parser".to_string(),
+                    task: "implement the parser".to_string(),
+                    write_paths: vec!["src/parser.rs".to_string()],
+                    briefing: "## 目标与原因\n目标：实现解析器\n".to_string(),
+                    project_context: "project map".to_string(),
+                    prior_issues: vec!["src/parser.rs:1 — 空输入仍然 panic".to_string()],
+                })
+                .unwrap(),
+            ),
+            (
+                "docs",
+                docs_prompt(&DocsVars {
+                    task_id: "task-2".to_string(),
+                    title: "refresh indexes".to_string(),
+                    task: "write AGENTS.md".to_string(),
+                    write_paths: vec!["AGENTS.md".to_string()],
+                    briefing: "## 目标与原因\n目标：刷新索引\n".to_string(),
+                    project_context: "project map".to_string(),
+                })
+                .unwrap(),
+            ),
+        ]
     }
 
     #[test]
@@ -500,6 +601,7 @@ mod tests {
     #[test]
     fn every_role_template_renders_with_its_vars() {
         let coder = coder_prompt(&CoderVars {
+            task_id: "task-1".to_string(),
             title: "add parser".to_string(),
             task: "implement the parser".to_string(),
             write_paths: vec!["src/parser.rs".to_string()],
@@ -534,6 +636,7 @@ mod tests {
         assert!(orchestrator.contains("ship the parser"));
 
         let docs = docs_prompt(&DocsVars {
+            task_id: "task-2".to_string(),
             title: "refresh indexes".to_string(),
             task: "write AGENTS.md".to_string(),
             write_paths: vec!["AGENTS.md".to_string()],
@@ -616,6 +719,7 @@ mod tests {
     #[test]
     fn the_coder_prompt_carries_the_unattended_workflow_contract() {
         let prompt = coder_prompt(&CoderVars {
+            task_id: "task-1".to_string(),
             title: "add parser".to_string(),
             task: "implement the parser".to_string(),
             write_paths: vec!["src/parser.rs".to_string()],
@@ -672,6 +776,7 @@ mod tests {
     #[test]
     fn the_coder_prompt_carries_the_delegated_contract_blocked_protocol_and_final_reply_gate() {
         let prompt = coder_prompt(&CoderVars {
+            task_id: "task-1".to_string(),
             title: "add parser".to_string(),
             task: "implement the parser".to_string(),
             write_paths: vec!["src/parser.rs".to_string()],
@@ -707,6 +812,7 @@ mod tests {
     #[test]
     fn the_coder_prompt_carries_the_progressive_index_contract() {
         let prompt = coder_prompt(&CoderVars {
+            task_id: "task-1".to_string(),
             title: "add parser".to_string(),
             task: "implement the parser".to_string(),
             write_paths: vec!["src/parser.rs".to_string()],
@@ -766,6 +872,7 @@ mod tests {
     #[test]
     fn the_docs_prompt_carries_the_delegated_contract_and_the_attribution() {
         let prompt = docs_prompt(&DocsVars {
+            task_id: "task-2".to_string(),
             title: "refresh indexes".to_string(),
             task: "write AGENTS.md".to_string(),
             write_paths: vec!["AGENTS.md".to_string()],
@@ -802,6 +909,10 @@ mod tests {
         ] {
             assert!(
                 template.contains("MiniMax-AI/minimax-code"),
+                "{template:.80}"
+            );
+            assert!(
+                template.contains("deepseek-ai/dsh-superagent-prototype"),
                 "{template:.80}"
             );
             assert!(template.contains("MIT"), "{template:.80}");
@@ -853,9 +964,218 @@ mod tests {
         for message in [CONTINUATION_HINT, REPEATED_REPLY_NUDGE, BLOCKED_NUDGE] {
             assert!(!message.contains(VERDICT_SCHEMA), "{message}");
             assert!(!message.contains(FINAL_REPLY_MARKER), "{message}");
+            assert!(!message.contains(PROGRESS_MARKER), "{message}");
+            let lowered = message.to_lowercase();
+            assert!(!lowered.contains("passed"), "{message}");
+            assert!(!lowered.contains("issues"), "{message}");
         }
         assert!(REPEATED_REPLY_NUDGE.contains("重复"));
         assert!(BLOCKED_NUDGE.contains("连续出现三轮"));
+    }
+
+    /// The drift guard: the tokens the parsers read and the tokens the templates
+    /// spell out are asserted against one list, never against a copy of it.
+    #[test]
+    fn the_templates_agree_with_the_contract_tokens() {
+        let verifier = verifier_prompt(&VerifierVars {
+            title: "audit parser".to_string(),
+            task: "verify the parser".to_string(),
+            write_paths: vec!["src/parser.rs".to_string()],
+            brief: "claim: all done\n".to_string(),
+            project_context: String::new(),
+        })
+        .unwrap();
+        let orchestrator = orchestrator_prompt(&OrchestratorVars {
+            goal: "ship the parser".to_string(),
+            project_context: String::new(),
+        })
+        .unwrap();
+
+        for (name, prompt) in worker_prompts() {
+            // A worker reply is read through these tokens, so the prompt has to
+            // name every one of them — except the progress signal, which belongs
+            // to the verifier alone.
+            for token in contract_tokens() {
+                if token == PROGRESS_MARKER {
+                    assert!(
+                        !prompt.contains(token),
+                        "the {name} prompt must not carry `{token}`"
+                    );
+                } else if !PROGRESS_REASONS.contains(&token) {
+                    assert!(prompt.contains(token), "the {name} prompt lacks `{token}`");
+                }
+            }
+
+            // A worker turn must never look like a verification request or like
+            // the final-reply turn the host sends later.
+            assert!(!prompt.contains(VERDICT_SCHEMA), "{name}");
+            assert!(!prompt.contains(FINAL_REPLY_MARKER), "{name}");
+            let lowered = prompt.to_lowercase();
+            assert!(!lowered.contains("passed"), "{name}");
+            assert!(!lowered.contains("issues"), "{name}");
+            assert!(
+                !prompt.contains("{{"),
+                "unfilled placeholder in {name} prompt"
+            );
+        }
+
+        // The verifier reads its own two statements.
+        assert!(verifier.contains(VERDICT_SCHEMA));
+        assert!(verifier.contains(PROGRESS_MARKER));
+        for reason in PROGRESS_REASONS {
+            assert!(
+                verifier.contains(reason),
+                "the verifier prompt lacks `{reason}`"
+            );
+        }
+
+        // Every prompt still renders with its vars.
+        assert!(orchestrator.contains("ship the parser"));
+        assert!(verifier.contains("claim: all done"));
+        assert!(!orchestrator.contains("{{"));
+        assert!(!verifier.contains("{{"));
+    }
+
+    #[test]
+    fn the_orchestrator_prompt_only_routes() {
+        let prompt = orchestrator_prompt(&OrchestratorVars {
+            goal: "ship the parser".to_string(),
+            project_context: String::new(),
+        })
+        .unwrap();
+
+        for rule in [
+            "只做路由",
+            "转述原始目标",
+            "路由事实",
+            "不得新增实现方案、验收标准、检查清单或技术选型",
+            "不得阅读代码、详细日志",
+            "不得替子代理解决阻塞",
+            "子代理从原始目标自行推导需求",
+        ] {
+            assert!(
+                prompt.contains(rule),
+                "the orchestrator prompt lacks `{rule}`"
+            );
+        }
+
+        // The plan JSON contract is untouched: same fields, same validation.
+        for field in [
+            "\"title\"",
+            "\"prompt\"",
+            "\"role\"",
+            "\"batch\"",
+            "\"depends_on\"",
+            "\"write_paths\"",
+        ] {
+            assert!(prompt.contains(field), "the plan contract lost {field}");
+        }
+    }
+
+    #[test]
+    fn the_worker_prompts_carry_the_same_report_contract() {
+        for (name, prompt) in worker_prompts() {
+            assert!(prompt.contains(REPORT_CONTRACT), "{name}");
+            // The grammar, one marker per line.
+            for line in [
+                "OCEAN_REPORT: <state>",
+                "SUMMARY: <one line of text>",
+                "QUESTION: <exactly one concrete question>",
+                "QUESTION_FOR: <pointer to what triggered the question>",
+            ] {
+                assert!(prompt.contains(line), "the {name} prompt lacks `{line}`");
+            }
+            for rule in [
+                "`waiting`：",
+                "恰好一个",
+                "`OCEAN_TASK_BLOCKED: <阻塞点>`",
+                "`ROLE_MISMATCH: <原因>`",
+                "协议错误",
+                "报告块优先于旧的完成标记与阻塞标记",
+            ] {
+                assert!(prompt.contains(rule), "the {name} prompt lacks `{rule}`");
+            }
+            // A retry checks the scene before it repeats an outside action.
+            assert!(prompt.contains(RECOVERY_NOTE), "{name}");
+        }
+    }
+
+    #[test]
+    fn injected_blocks_are_clamped_to_their_budgets() {
+        let long_briefing = "b".repeat(MAX_BRIEFING_CHARS + 100);
+        let long_context = "c".repeat(MAX_CONTEXT_BLOCK_CHARS + 100);
+        let prompt = coder_prompt(&CoderVars {
+            task_id: "task-42".to_string(),
+            title: "add parser".to_string(),
+            task: "implement the parser".to_string(),
+            write_paths: Vec::new(),
+            briefing: long_briefing.clone(),
+            project_context: long_context.clone(),
+            prior_issues: Vec::new(),
+        })
+        .unwrap();
+        assert!(!prompt.contains(&long_briefing));
+        assert!(!prompt.contains(&long_context));
+        assert!(prompt.contains("完整内容见 task-42"));
+        assert!(prompt.contains(&format!("完整内容见 {CONTEXT_READ_POINTER}")));
+
+        // A block that fits is injected verbatim and carries no note.
+        let short = coder_prompt(&CoderVars {
+            task_id: "task-42".to_string(),
+            title: "add parser".to_string(),
+            task: "implement the parser".to_string(),
+            write_paths: Vec::new(),
+            briefing: "目标：实现解析器".to_string(),
+            project_context: "project map".to_string(),
+            prior_issues: Vec::new(),
+        })
+        .unwrap();
+        assert!(short.contains("目标：实现解析器"));
+        assert!(short.contains("project map"));
+        assert!(!short.contains("已截断"));
+    }
+
+    #[test]
+    fn the_dynamic_blocks_come_after_the_fixed_template() {
+        // The fixed sections keep a stable prefix; everything injected trails them.
+        for (template, last_fixed, dynamic) in [
+            (
+                CODER_TEMPLATE,
+                "## 完成协议（必须严格遵守）",
+                vec![
+                    "{{briefing}}",
+                    "{{project_context}}",
+                    "{{prior_issues}}",
+                    "{{recovery_note}}",
+                ],
+            ),
+            (
+                DOCS_TEMPLATE,
+                "## 完成协议（必须严格遵守）",
+                vec!["{{briefing}}", "{{project_context}}", "{{recovery_note}}"],
+            ),
+            (
+                VERIFIER_TEMPLATE,
+                "## 实质进展信号（必须严格遵守）",
+                vec!["{{project_context}}", "{{brief}}"],
+            ),
+            (
+                ORCHESTRATOR_TEMPLATE,
+                "## 拆分规则",
+                vec!["{{project_context}}"],
+            ),
+        ] {
+            let mut previous = template
+                .find(last_fixed)
+                .unwrap_or_else(|| panic!("`{last_fixed}` is gone"));
+            for placeholder in dynamic {
+                let at = template
+                    .find(placeholder)
+                    .unwrap_or_else(|| panic!("`{placeholder}` is gone"));
+                assert!(at > previous, "`{placeholder}` precedes the fixed sections");
+                previous = at;
+            }
+        }
     }
 
     #[test]

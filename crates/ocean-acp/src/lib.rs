@@ -13,7 +13,7 @@ mod permission;
 pub use client::{
     spawn, AgentConnection, AgentSession, ClientOptions, PromptOutcome, SessionUpdate, StopReason,
 };
-pub use error::AcpError;
+pub use error::{is_transient_error, AcpError};
 pub use permission::{
     PermissionDecision, PermissionOption, PermissionOptionKind, PermissionPolicy, PermissionRecord,
     PermissionRequest,

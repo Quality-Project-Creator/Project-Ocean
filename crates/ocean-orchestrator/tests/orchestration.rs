@@ -13,13 +13,14 @@ use ocean_core::context::ProjectStore;
 use ocean_core::domain::{AgentConfig, Project, Role, Task, TaskState};
 use ocean_core::events::Event;
 use ocean_core::prompts::{
-    BLOCKED_NUDGE, COMPLETION_MARKER, CONTINUATION_HINT, FINAL_REPLY_MARKER, REPEATED_REPLY_NUDGE,
-    SCHEMA_RETRY_INSTRUCTION,
+    BLOCKED_NUDGE, COMPLETION_MARKER, CONTINUATION_HINT, FINAL_REPLY_MARKER, RECOVERY_NOTE,
+    REPEATED_REPLY_NUDGE, SCHEMA_RETRY_INSTRUCTION,
 };
 use ocean_core::registry::AgentRegistry;
 use ocean_core::verdict::Verdict;
 use ocean_orchestrator::{
-    AgentAssignment, Orchestrator, OrchestratorConfig, RunSummary, FILE_CHANGE_LIMITATIONS,
+    AgentAssignment, AttentionPolicy, Orchestrator, OrchestratorConfig, RunState, RunSummary,
+    FILE_CHANGE_LIMITATIONS,
 };
 use serde_json::Value;
 use tokio::sync::broadcast;
@@ -189,6 +190,8 @@ fn config() -> OrchestratorConfig {
         repeated_not_met_limit: 5,
         repeated_reply_limit: 3,
         blocked_turn_limit: 3,
+        no_progress_limit: 2,
+        attention_policy: AttentionPolicy::Wait,
     }
 }
 
@@ -614,6 +617,8 @@ async fn a_failing_verdict_requeues_the_task_and_its_gaps_reach_the_next_attempt
     assert!(retry.contains("1. mock agent: scripted gap one"), "{retry}");
     assert!(retry.contains("2. mock agent: scripted gap two"));
     assert!(retry.contains("已经试过、不要重走同一条路"));
+    // A retry checks the scene before it repeats an outside action.
+    assert!(retry.contains(RECOVERY_NOTE), "{retry}");
     // A coder prompt must never look like a request for a verdict, or the
     // completion loop would never see the marker.
     let lower = retry.to_lowercase();
@@ -1295,6 +1300,7 @@ async fn an_agent_that_cannot_be_spawned_fails_only_its_own_task() {
     let good = coder_task("good", "do the thing", "src/a.rs");
     let mut bad = Task::new("audit", "audit it", Role::Verifier);
     bad.write_paths = vec![PathBuf::from("src/b.rs")];
+    let mut events = orchestrator.subscribe();
 
     let summary = orchestrator.execute(vec![good, bad]).await;
 
@@ -1307,6 +1313,13 @@ async fn an_agent_that_cannot_be_spawned_fails_only_its_own_task() {
     assert_eq!(summary.tasks[1].state, TaskState::Failed);
     let reason = summary.tasks[1].reason.as_deref().unwrap_or_default();
     assert!(reason.contains("ocean-no-such-agent-4f2c"), "{reason}");
+    // A launch that failed is never tried again, so one failure stays a task
+    // error instead of becoming a system problem.
+    let system_problems = drain(&mut events)
+        .into_iter()
+        .filter(|event| matches!(event, Event::Error { task_id: None, .. }))
+        .count();
+    assert_eq!(system_problems, 0, "a single spawn failure is not retried");
 }
 
 #[tokio::test]
@@ -1327,4 +1340,502 @@ async fn a_task_whose_dependency_failed_fails_with_a_clear_reason() {
     let reason = summary.tasks[1].reason.as_deref().unwrap_or_default();
     assert!(reason.contains("first"), "{reason}");
     assert_eq!(summary.tasks[1].attempts, 0, "a blocked task never runs");
+}
+
+// ----- structured reports ---------------------------------------------------
+
+#[tokio::test]
+async fn a_progress_report_keeps_probing_until_the_probe_budget_runs_out() {
+    let fixture = split_fixture("report-progress", "MOCK:report=progress", "");
+    let mut config = config();
+    config.max_probes = 2;
+    let orchestrator = orchestrator(&fixture, config, split_assignment());
+    let task = coder_task("still working", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    let reason = reason_of(&summary, 0);
+    assert!(reason.contains("2 status probe"), "{reason}");
+    assert_eq!(
+        prompts(&fixture.store, id, "coder").len(),
+        3,
+        "kickoff plus two probes"
+    );
+    assert!(prompts(&fixture.store, id, "verifier").is_empty());
+}
+
+#[tokio::test]
+async fn a_ready_report_reaches_the_final_reply_gate_and_the_verifier() {
+    let fixture = split_fixture("report-ready", "MOCK:report=ready", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("ready", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    assert_eq!(summary.tasks[0].verdict, Some(Verdict::Pass));
+    let sent = prompts(&fixture.store, id, "coder");
+    assert_eq!(sent.len(), 2, "kickoff and final reply");
+    assert!(sent[1].contains(FINAL_REPLY_MARKER));
+    assert_eq!(prompts(&fixture.store, id, "verifier").len(), 1);
+}
+
+#[tokio::test]
+async fn a_blocked_report_goes_through_the_blocker_audit() {
+    let fixture = split_fixture("report-blocked", "MOCK:report=blocked", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("blocked", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(
+        reason_of(&summary, 0),
+        "blocked: mock agent: scripted blocker"
+    );
+    assert_eq!(
+        prompts(&fixture.store, id, "coder").len(),
+        3,
+        "the same blocker for three turns in a row"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_report_fails_the_task_without_a_retry() {
+    let fixture = split_fixture("report-failed", "MOCK:report=failed", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("doomed", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(summary.tasks[0].attempts, 1, "a failed task is not retried");
+    let reason = reason_of(&summary, 0);
+    assert!(reason.starts_with("failed: "), "{reason}");
+    assert!(reason.contains("mock agent: answered prompt 1"), "{reason}");
+    assert_eq!(prompts(&fixture.store, id, "coder").len(), 1);
+    assert!(prompts(&fixture.store, id, "verifier").is_empty());
+}
+
+#[tokio::test]
+async fn a_dropped_report_ends_the_task_quietly() {
+    let fixture = split_fixture("report-dropped", "MOCK:report=dropped", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("nothing to do", "do the thing", "src/a.rs");
+    let id = task.id;
+    let mut events = orchestrator.subscribe();
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Cancelled);
+    let reason = reason_of(&summary, 0);
+    assert!(reason.starts_with("dropped"), "{reason}");
+    let errors = drain(&mut events)
+        .into_iter()
+        .filter(|event| matches!(event, Event::Error { .. }))
+        .count();
+    assert_eq!(errors, 0, "a dropped task must not raise an error");
+    assert!(prompts(&fixture.store, id, "verifier").is_empty());
+}
+
+#[tokio::test]
+async fn a_malformed_report_is_a_protocol_error_that_keeps_probing() {
+    let fixture = split_fixture("report-malformed", "MOCK:echo=OCEAN_REPORT: sideways", "");
+    let mut config = config();
+    config.max_probes = 1;
+    let orchestrator = orchestrator(&fixture, config, split_assignment());
+    let task = coder_task("confused", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    let reason = reason_of(&summary, 0);
+    assert!(
+        reason.contains("did not report completion after 1 status probe"),
+        "{reason}"
+    );
+    assert_eq!(prompts(&fixture.store, id, "coder").len(), 2);
+    let logged = session_entries(&fixture.store, id)
+        .into_iter()
+        .any(|entry| {
+            entry["kind"] == "error"
+                && entry["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("malformed report block")
+        });
+    assert!(logged, "the protocol error is recorded in the session log");
+}
+
+// ----- attention ------------------------------------------------------------
+
+#[tokio::test]
+async fn a_waiting_report_parks_the_task_and_asks_a_person() {
+    let fixture = split_fixture(
+        "report-waiting",
+        "MOCK:report=waiting MOCK:question=which database? MOCK:question_for=src/db.rs:42",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("needs a person", "do the thing", "src/a.rs");
+    let id = task.id;
+    let mut events = orchestrator.subscribe();
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    // The run does not block: it ends with the task parked.
+    assert_eq!(summary.tasks[0].state, TaskState::AwaitingHuman);
+    assert!(summary.tasks[0].awaiting_human);
+    assert_eq!(
+        summary.tasks[0].question.as_deref(),
+        Some("which database?")
+    );
+    let attention = drain(&mut events)
+        .into_iter()
+        .find_map(|event| match event {
+            Event::Attention {
+                task_id,
+                question,
+                question_for,
+            } if task_id == id => Some((question, question_for)),
+            _ => None,
+        });
+    assert_eq!(
+        attention,
+        Some((
+            "which database?".to_string(),
+            Some("src/db.rs:42".to_string())
+        ))
+    );
+    assert!(session_entries(&fixture.store, id)
+        .iter()
+        .any(|entry| entry["kind"] == "attention"));
+}
+
+#[tokio::test]
+async fn answering_a_parked_task_resumes_it_with_the_answer_in_its_briefing() {
+    let fixture = split_fixture(
+        "report-answer",
+        "MOCK:report=waiting MOCK:question=which database?",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("needs a person", "do the thing", "src/a.rs");
+    let id = task.id;
+    let summary = orchestrator.execute(vec![task]).await;
+    assert_eq!(summary.tasks[0].state, TaskState::AwaitingHuman);
+
+    orchestrator
+        .answer(id, "use postgres")
+        .await
+        .expect("a parked task accepts an answer");
+
+    // The answered task ran again on its own; the scripted agent asks once
+    // more, so it parks again with a second question in the queue.
+    let parked = orchestrator
+        .snapshot()
+        .tasks
+        .into_iter()
+        .find(|task| task.id == id)
+        .expect("the task is still part of the run");
+    assert_eq!(parked.attempts, 2);
+    assert_eq!(parked.state, TaskState::AwaitingHuman);
+    let kickoff = prompts_in(&fixture.store, id, "coder", 2)
+        .into_iter()
+        .next()
+        .expect("the resumed attempt got a kickoff prompt");
+    assert!(kickoff.contains("use postgres"), "{kickoff}");
+    assert!(kickoff.contains(RECOVERY_NOTE), "{kickoff}");
+    assert!(session_entries(&fixture.store, id)
+        .iter()
+        .any(|entry| entry["kind"] == "answer"));
+}
+
+#[tokio::test]
+async fn a_fresh_orchestrator_answers_a_persisted_parked_task_and_leaves_the_rest_alone() {
+    let fixture = split_fixture("report-answer-persisted", "", "");
+    let other = coder_task("still queued", "do the other thing", "src/b.rs");
+    let mut parked = coder_task("needs a person", "do the thing", "src/a.rs");
+    parked.attempts = 1;
+    parked.depends_on = vec![other.id];
+    parked.set_state(TaskState::AwaitingHuman);
+    let id = parked.id;
+    fixture
+        .store
+        .save_tasks(&[parked, other.clone()])
+        .expect("persist the snapshot");
+
+    // No run in this process: the engine holds nothing but `.ocean/tasks.json`.
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+
+    let error = orchestrator
+        .answer(other.id, "use postgres")
+        .await
+        .expect_err("a task that is not parked takes no answer");
+    assert!(format!("{error:#}").contains("not waiting for a person"));
+
+    orchestrator
+        .answer(id, "use postgres")
+        .await
+        .expect("a persisted parked task accepts an answer");
+
+    let tasks = fixture.store.load_tasks().expect("tasks.json");
+    let answered = tasks
+        .iter()
+        .find(|task| task.id == id)
+        .expect("the answered task");
+    assert_eq!(answered.state, TaskState::Completed);
+    assert_eq!(answered.attempts, 2);
+    assert_eq!(
+        tasks.iter().find(|task| task.id == other.id),
+        Some(&other),
+        "the other task must stay exactly as it was persisted"
+    );
+    assert!(
+        !fixture.store.session_path(other.id).exists(),
+        "the other task must not be executed"
+    );
+    let kickoff = prompts_in(&fixture.store, id, "coder", 2)
+        .into_iter()
+        .next()
+        .expect("the resumed attempt got a kickoff prompt");
+    assert!(kickoff.contains("use postgres"), "{kickoff}");
+    assert!(kickoff.contains(RECOVERY_NOTE), "{kickoff}");
+    assert!(session_entries(&fixture.store, id)
+        .iter()
+        .any(|entry| entry["kind"] == "answer"));
+}
+
+#[tokio::test]
+async fn answering_inside_an_active_run_requeues_the_task_into_that_run() {
+    let fixture = split_fixture(
+        "report-answer-active",
+        "MOCK:report=waiting MOCK:question=which database?",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let parked = coder_task("needs a person", "do the thing", "src/a.rs");
+    let id = parked.id;
+    // The slow task keeps the run active while the question is answered.
+    let slow = coder_task("slow", "MOCK:delay_ms=2000", "src/b.rs");
+    let mut events = orchestrator.subscribe();
+    let run = tokio::spawn({
+        let orchestrator = orchestrator.clone();
+        async move { orchestrator.execute(vec![parked, slow]).await }
+    });
+    loop {
+        let event = events.recv().await.expect("the run keeps emitting");
+        if matches!(event, Event::Attention { task_id, .. } if task_id == id) {
+            break;
+        }
+    }
+    assert_eq!(orchestrator.snapshot().run, RunState::Running);
+
+    orchestrator
+        .answer(id, "use postgres")
+        .await
+        .expect("an active run accepts an answer");
+
+    let summary = run.await.expect("the run finished");
+    let answered = summary
+        .tasks
+        .iter()
+        .find(|task| task.id == id)
+        .expect("the answered task");
+    // The run's own scheduler picked the task up again; the scripted agent
+    // asks once more, so it parks with a second question.
+    assert_eq!(answered.attempts, 2);
+    assert_eq!(answered.state, TaskState::AwaitingHuman);
+    let kickoff = prompts_in(&fixture.store, id, "coder", 2)
+        .into_iter()
+        .next()
+        .expect("the requeued attempt got a kickoff prompt");
+    assert!(kickoff.contains("use postgres"), "{kickoff}");
+}
+
+#[tokio::test]
+async fn an_answer_is_refused_when_the_task_is_not_waiting_for_a_person() {
+    let fixture = split_fixture("report-answer-refused", "", "");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("done", "do the thing", "src/a.rs");
+    let id = task.id;
+    let summary = orchestrator.execute(vec![task]).await;
+    assert_eq!(summary.tasks[0].state, TaskState::Completed);
+
+    let error = orchestrator
+        .answer(id, "use postgres")
+        .await
+        .expect_err("a completed task takes no answer");
+    assert!(format!("{error:#}").contains("not waiting for a person"));
+}
+
+#[tokio::test]
+async fn the_fail_attention_policy_fails_the_task_as_blocked() {
+    let fixture = split_fixture(
+        "report-waiting-fail",
+        "MOCK:report=waiting MOCK:question=which database?",
+        "",
+    );
+    let mut config = config();
+    config.attention_policy = AttentionPolicy::Fail;
+    let orchestrator = orchestrator(&fixture, config, split_assignment());
+    let task = coder_task("unattended", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(reason_of(&summary, 0), "blocked: which database?");
+    assert_eq!(prompts(&fixture.store, id, "coder").len(), 1);
+}
+
+#[tokio::test]
+async fn the_continue_attention_policy_keeps_probing() {
+    let fixture = split_fixture(
+        "report-waiting-continue",
+        "MOCK:report=waiting MOCK:question=which database?",
+        "",
+    );
+    let mut config = config();
+    config.attention_policy = AttentionPolicy::Continue;
+    config.max_probes = 2;
+    let orchestrator = orchestrator(&fixture, config, split_assignment());
+    let task = coder_task("unattended", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    let reason = reason_of(&summary, 0);
+    assert!(reason.contains("2 status probe"), "{reason}");
+    assert_eq!(prompts(&fixture.store, id, "coder").len(), 3);
+}
+
+// ----- substantive progress -------------------------------------------------
+
+#[tokio::test]
+async fn two_verifications_without_progress_pause_the_task() {
+    let fixture = split_fixture("no-progress", "", "MOCK:fail_verification MOCK:progress=no");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let mut task = coder_task("stuck", "do the thing", "src/a.rs");
+    task.max_attempts = 10;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(summary.tasks[0].attempts, 2);
+    assert_eq!(reason_of(&summary, 0), "paused(no_substantive_progress)");
+}
+
+#[tokio::test]
+async fn a_drifted_verification_fails_the_task_at_once() {
+    let fixture = split_fixture(
+        "drifted",
+        "",
+        "MOCK:fail_verification MOCK:progress=no MOCK:progress_reason=drifted",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let mut task = coder_task("off track", "do the thing", "src/a.rs");
+    task.max_attempts = 10;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(summary.tasks[0].attempts, 1, "drift is never retried");
+    assert_eq!(reason_of(&summary, 0), "drifted_from_objective");
+}
+
+#[tokio::test]
+async fn a_missing_progress_line_is_not_a_no_progress_signal() {
+    let fixture = split_fixture("no-signal", "", "MOCK:fail_verification");
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let mut task = coder_task("unverified", "do the thing", "src/a.rs");
+    task.max_attempts = 3;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    assert_eq!(
+        summary.tasks[0].attempts, 3,
+        "the retry budget is spent, the progress breaker never fires"
+    );
+    let reason = reason_of(&summary, 0);
+    assert!(
+        reason.contains("verification failed after 3 attempt(s)"),
+        "{reason}"
+    );
+}
+
+// ----- transient failures ---------------------------------------------------
+
+#[tokio::test]
+async fn a_transient_prompt_failure_is_tried_three_times() {
+    let fixture = fixture_with("transient", vec![agent_with("slow", "MOCK:delay_ms=3000")]);
+    let mut config = config();
+    config.verify = false;
+    config.prompt_timeout = Duration::from_millis(100);
+    let orchestrator = orchestrator(&fixture, config, AgentAssignment::single("slow"));
+    let task = coder_task("slow", "do the thing", "src/a.rs");
+    let id = task.id;
+    let mut events = orchestrator.subscribe();
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(summary.tasks[0].state, TaskState::Failed);
+    let reason = reason_of(&summary, 0);
+    assert!(reason.contains("timed out"), "{reason}");
+    assert_eq!(
+        prompts(&fixture.store, id, "slow").len(),
+        3,
+        "a transient failure is tried three times"
+    );
+    // The third failure of one kind in a row is what becomes a system problem.
+    let system_problems = drain(&mut events)
+        .into_iter()
+        .filter(|event| matches!(event, Event::Error { task_id: None, .. }))
+        .count();
+    assert_eq!(system_problems, 1);
+}
+
+// ----- legacy replies -------------------------------------------------------
+
+#[tokio::test]
+async fn a_reply_without_a_report_block_still_follows_the_legacy_markers() {
+    let fixture = split_fixture(
+        "legacy-markers",
+        "MOCK:blocked=needs credentials MOCK:blocked_first=2",
+        "",
+    );
+    let orchestrator = orchestrator(&fixture, config(), split_assignment());
+    let task = coder_task("legacy", "do the thing", "src/a.rs");
+    let id = task.id;
+
+    let summary = orchestrator.execute(vec![task]).await;
+
+    assert_eq!(
+        summary.tasks[0].state,
+        TaskState::Completed,
+        "{:?}",
+        summary.tasks[0].reason
+    );
+    assert_eq!(summary.tasks[0].verdict, Some(Verdict::Pass));
+    let sent = prompts(&fixture.store, id, "coder");
+    assert_eq!(sent.len(), 4, "two blocked turns, then work and hand-over");
+    for probe in &sent[1..3] {
+        assert!(probe.contains(BLOCKED_NUDGE), "{probe}");
+    }
+    assert!(replies(&fixture.store, id, 1)
+        .iter()
+        .any(|reply| reply.contains(COMPLETION_MARKER)));
 }

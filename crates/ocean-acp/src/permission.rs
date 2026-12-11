@@ -3,8 +3,8 @@
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
-    SelectedPermissionOutcome, ToolKind,
+    Meta, PermissionOptionId, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, ToolKind,
 };
 use ocean_core::ceiling::{classify_request, role_allows};
 use ocean_core::domain::Role;
@@ -140,6 +140,25 @@ pub(crate) fn decide(
         reason,
     };
     (record, outcome)
+}
+
+/// The `_meta` key carrying a refusal's reason to the agent. ACP v1 has no
+/// reason field on a permission response, so `_meta` is the only place for one.
+const REASON_META_KEY: &str = "ocean.permission.reason";
+
+/// The answer to send the agent: `outcome`, plus the policy's reason under
+/// [`REASON_META_KEY`] when it refused with one.
+pub(crate) fn respond(
+    record: &PermissionRecord,
+    outcome: RequestPermissionOutcome,
+) -> RequestPermissionResponse {
+    let response = RequestPermissionResponse::new(outcome);
+    let Some(reason) = &record.reason else {
+        return response;
+    };
+    let mut meta = Meta::new();
+    meta.insert(REASON_META_KEY.to_string(), reason.clone().into());
+    response.meta(meta)
 }
 
 /// The signal the ceiling classifies: the tool-call kind when the agent sent a
@@ -376,5 +395,28 @@ mod tests {
             assert_eq!(record.decision, expected);
             assert_eq!(record.reason, None);
         }
+    }
+
+    #[test]
+    fn a_refusal_tells_the_agent_why_and_an_approval_carries_no_reason() {
+        let request = tool_request(
+            ToolCallUpdateFields::new().name("fs_write".to_string()),
+            &BOTH,
+        );
+        let (record, outcome) = decide(
+            "verifier",
+            &request,
+            &PermissionPolicy::Ceiling(Role::Verifier),
+        );
+        let response = respond(&record, outcome);
+        let meta = response.meta.expect("the agent is told why");
+        assert_eq!(meta[REASON_META_KEY].as_str(), record.reason.as_deref());
+        assert_eq!(
+            response.outcome,
+            RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new("option-1"))
+        );
+
+        let (record, outcome) = decide("coder", &request, &PermissionPolicy::AutoApprove);
+        assert!(respond(&record, outcome).meta.is_none());
     }
 }

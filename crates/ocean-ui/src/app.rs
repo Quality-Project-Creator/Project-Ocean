@@ -1,6 +1,7 @@
 //! The window: projects on the left, the agent board in the middle and the
 //! agent configuration on the right.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use gpui::{div, prelude::*, px, rgb, Context, Div, Entity, FontWeight, MouseButton, Window};
@@ -14,8 +15,8 @@ use uuid::Uuid;
 use crate::bridge::{Bridge, Message, Update};
 use crate::forms::{create_project_in_index, project_agent, set_project_agent, AgentForm};
 use crate::state::{
-    report_lines, report_reason, role_label, run_label, state_label, verdict_text, Board,
-    OUTPUT_TAIL,
+    healthy_groups, needs_you, permission_rows, reason_label, report_lines, report_reason,
+    role_label, run_label, state_label, verdict_text, Board, OUTPUT_TAIL,
 };
 use crate::text_field::TextField;
 
@@ -48,6 +49,12 @@ pub struct OceanApp {
     agent_args: Entity<TextField>,
     agent_env: Entity<TextField>,
     agent_description: Entity<TextField>,
+    /// Whether the expanded view shows every task card.
+    show_all: bool,
+    /// Tasks whose steps list is open.
+    open_steps: HashSet<Uuid>,
+    /// One answer input per parked task.
+    answers: HashMap<Uuid, Entity<TextField>>,
 }
 
 impl OceanApp {
@@ -85,6 +92,9 @@ impl OceanApp {
             agent_args: cx.new(|cx| TextField::new("参数，用空格分隔", cx)),
             agent_env: cx.new(|cx| TextField::new("环境变量，KEY=VALUE，用逗号分隔", cx)),
             agent_description: cx.new(|cx| TextField::new("说明", cx)),
+            show_all: false,
+            open_steps: HashSet::new(),
+            answers: HashMap::new(),
         }
     }
 
@@ -113,7 +123,22 @@ impl OceanApp {
         };
         self.selected = Some(id);
         self.board.load_persisted(tasks);
+        self.reload_permissions();
         cx.notify();
+    }
+
+    /// Read back what each task's session log says about the permissions it
+    /// asked for; the log is the only place those decisions are written.
+    fn reload_permissions(&mut self) {
+        let Some(root) = self.current_project().map(|project| project.root.clone()) else {
+            return;
+        };
+        let store = ProjectStore::new(root);
+        let ids: Vec<Uuid> = self.board.tasks.iter().map(|task| task.id).collect();
+        for task_id in ids {
+            let log = std::fs::read_to_string(store.session_path(task_id)).unwrap_or_default();
+            self.board.set_permissions(task_id, permission_rows(&log));
+        }
     }
 
     fn create_project(&mut self, cx: &mut Context<Self>) {
@@ -169,6 +194,51 @@ impl OceanApp {
         } else {
             self.status = Some("当前没有运行中的任务".to_string());
         }
+        cx.notify();
+    }
+
+    /// The answer input of one parked task, created the first time it shows.
+    fn answer_field(&mut self, task_id: Uuid, cx: &mut Context<Self>) -> Entity<TextField> {
+        self.answers
+            .entry(task_id)
+            .or_insert_with(|| cx.new(|cx| TextField::new("写下你的回答", cx)))
+            .clone()
+    }
+
+    fn answer_question(&mut self, task_id: Uuid, cx: &mut Context<Self>) {
+        let Some(project) = self.current_project().cloned() else {
+            return;
+        };
+        let answer = self
+            .answers
+            .get(&task_id)
+            .map(|field| field.read(cx).content().trim().to_string())
+            .unwrap_or_default();
+        if answer.is_empty() {
+            self.status = Some("请先写下回答".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(agent_id) = project_agent(&project).map(|agent| agent.id.clone()) else {
+            self.status = Some("请先在右侧代理面板中为项目选择一个代理".to_string());
+            cx.notify();
+            return;
+        };
+        self.bridge
+            .answer(project, self.registry.clone(), agent_id, task_id, answer);
+        self.status = Some("已提交回答，任务继续执行".to_string());
+        cx.notify();
+    }
+
+    fn toggle_steps(&mut self, task_id: Uuid, cx: &mut Context<Self>) {
+        if !self.open_steps.remove(&task_id) {
+            self.open_steps.insert(task_id);
+        }
+        cx.notify();
+    }
+
+    fn toggle_all(&mut self, cx: &mut Context<Self>) {
+        self.show_all = !self.show_all;
         cx.notify();
     }
 
@@ -279,6 +349,11 @@ impl OceanApp {
                         ""
                     }
                 ));
+                self.reload_permissions();
+            }
+            Update::Answered(task_id) => {
+                self.status = Some(format!("已回答任务 {task_id}，它已继续执行"));
+                self.reload_permissions();
             }
             Update::Failed(reason) => self.status = Some(reason),
         }
@@ -348,7 +423,7 @@ impl OceanApp {
             )
     }
 
-    fn board_area(&self, cx: &mut Context<Self>) -> Div {
+    fn board_area(&mut self, cx: &mut Context<Self>) -> Div {
         let Some(project) = self.current_project() else {
             return div()
                 .flex_1()
@@ -362,6 +437,10 @@ impl OceanApp {
             Some(agent) => format!("代理：{}（{}）", agent.name, agent.id),
             None => "代理：未选择，请在右侧面板中点击一个代理".to_string(),
         };
+        let project_name = project.name.clone();
+        let project_root = project.root.display().to_string();
+        let attention = self.needs_you_area(cx);
+        let expanded = self.task_list(cx);
         let column = div()
             .flex()
             .flex_col()
@@ -382,16 +461,11 @@ impl OceanApp {
                                 div()
                                     .text_lg()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(project.name.clone()),
+                                    .child(project_name),
                             )
                             .child(badge(run_label(self.board.run), ACCENT)),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(project.root.display().to_string()),
-                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(project_root))
                     .child(div().text_xs().text_color(rgb(MUTED)).child(agent)),
             )
             .child(
@@ -404,8 +478,19 @@ impl OceanApp {
                     .child(button("开始", cx, |app, _window, cx| app.start_run(cx)))
                     .child(button("取消", cx, |app, _window, cx| app.cancel_run(cx))),
             )
-            .child(self.task_list())
+            .child(attention)
+            .child(button(
+                if self.show_all {
+                    "收起全部任务"
+                } else {
+                    "展开全部任务"
+                },
+                cx,
+                |app, _window, cx| app.toggle_all(cx),
+            ))
+            .child(expanded)
             .child(self.lease_list())
+            .child(self.permission_list())
             .child(self.error_list());
         div().flex_1().h_full().child(
             div()
@@ -416,7 +501,109 @@ impl OceanApp {
         )
     }
 
-    fn task_list(&self) -> Div {
+    /// The top of the board answers "what needs me now": the questions waiting
+    /// for an answer, with an input each, then the tasks that failed.
+    /// Everything healthy folds into one compact row per state.
+    fn needs_you_area(&mut self, cx: &mut Context<Self>) -> Div {
+        let waiting: Vec<Task> = needs_you(&self.board.tasks).into_iter().cloned().collect();
+        let groups = healthy_groups(&self.board.tasks);
+        let mut body = div().flex().flex_col().gap_2();
+        if waiting.is_empty() {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("现在没有需要你处理的事"),
+            );
+        }
+        for task in &waiting {
+            let id = task.id;
+            let attention = self
+                .board
+                .attention(id)
+                .map(|attention| (attention.question.clone(), attention.question_for.clone()));
+            let reason = self
+                .board
+                .report(id)
+                .and_then(report_reason)
+                .map(str::to_string);
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .p_3()
+                .rounded_md()
+                .bg(rgb(PANEL))
+                .border_1()
+                .border_color(rgb(BORDER))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(badge(role_label(task.role), RAISED))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(task.title.clone()),
+                        )
+                        .child(badge(state_label(task.state), state_color(task.state))),
+                );
+            if let Some((question, question_for)) = attention {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(WARN))
+                        .child(format!("问题：{question}")),
+                );
+                if let Some(pointer) = question_for {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("来源：{pointer}")),
+                    );
+                }
+                let field = self.answer_field(id, cx);
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().child(field))
+                        .child(button("回答", cx, move |app, _window, cx| {
+                            app.answer_question(id, cx)
+                        })),
+                );
+            }
+            if let Some(reason) = reason {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(BAD))
+                        .truncate()
+                        .child(format!("终止原因：{}", reason_text(&reason))),
+                );
+            }
+            body = body.child(card);
+        }
+        for (state, count) in groups {
+            body = body.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("{} × {count}", state_label(state))),
+            );
+        }
+        section("需要你", body)
+    }
+
+    fn task_list(&self, cx: &mut Context<Self>) -> Div {
         let mut list = div().flex().flex_col().gap_2();
         if self.board.tasks.is_empty() {
             list = list.child(
@@ -425,13 +612,15 @@ impl OceanApp {
                     .child("暂无任务：输入目标后点击「开始」"),
             );
         }
-        for task in &self.board.tasks {
-            list = list.child(self.task_card(task));
+        if self.show_all {
+            for task in &self.board.tasks {
+                list = list.child(self.task_card(task, cx));
+            }
         }
         section("任务", list)
     }
 
-    fn task_card(&self, task: &Task) -> Div {
+    fn task_card(&self, task: &Task, cx: &mut Context<Self>) -> Div {
         let mut card = div()
             .flex()
             .flex_col()
@@ -478,7 +667,7 @@ impl OceanApp {
                     .text_xs()
                     .text_color(rgb(WARN))
                     .truncate()
-                    .child(format!("终止原因：{reason}")),
+                    .child(format!("终止原因：{}", reason_text(reason))),
             );
         }
         if let Some(report) = report {
@@ -503,7 +692,82 @@ impl OceanApp {
                 );
             }
         }
-        card
+        card.child(self.steps_block(task.id, cx))
+    }
+
+    /// What the agent did, folded from the event stream and never persisted:
+    /// one row per thing it did in the world, collapsed until asked for.
+    fn steps_block(&self, task_id: Uuid, cx: &mut Context<Self>) -> Div {
+        let steps = self.board.steps(task_id);
+        if steps.is_empty() {
+            return div();
+        }
+        let open = self.open_steps.contains(&task_id);
+        let mut block = div().flex().flex_col().gap_1().child(button(
+            if open { "收起步骤" } else { "展开步骤" },
+            cx,
+            move |app, _window, cx| app.toggle_steps(task_id, cx),
+        ));
+        if open {
+            for step in steps {
+                let repeat = if step.repeat > 1 {
+                    format!(" ×{}", step.repeat)
+                } else {
+                    String::new()
+                };
+                block = block.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .truncate()
+                        .child(format!("{}：{}{repeat}", step.verb, step.detail)),
+                );
+            }
+        }
+        block
+    }
+
+    /// Every permission decision the tasks' session logs recorded, with the
+    /// reason a refusal carried back to the agent.
+    fn permission_list(&self) -> Div {
+        let mut list = div().flex().flex_col().gap_1();
+        if self
+            .board
+            .tasks
+            .iter()
+            .all(|task| self.board.permissions(task.id).is_empty())
+        {
+            list = list.child(div().text_xs().text_color(rgb(MUTED)).child("没有权限请求"));
+        }
+        for task in &self.board.tasks {
+            for row in self.board.permissions(task.id) {
+                let decision = if row.decision == "deny" {
+                    "拒绝"
+                } else {
+                    "允许"
+                };
+                let mut line =
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(div().text_xs().child(format!(
+                            "{} · {decision} · {}",
+                            self.board.task_title(task.id),
+                            row.tool_call
+                        )));
+                if let Some(reason) = &row.reason {
+                    line = line.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(BAD))
+                            .child(format!("拒绝理由：{reason}")),
+                    );
+                }
+                list = list.child(line);
+            }
+        }
+        section("权限请求", list)
     }
 
     fn lease_list(&self) -> Div {
@@ -673,6 +937,9 @@ impl OceanApp {
 
 impl Render for OceanApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sidebar = self.sidebar(cx);
+        let board = self.board_area(cx);
+        let agents = self.agent_panel(cx);
         div()
             .flex()
             .flex_col()
@@ -686,9 +953,9 @@ impl Render for OceanApp {
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar(cx))
-                    .child(self.board_area(cx))
-                    .child(self.agent_panel(cx)),
+                    .child(sidebar)
+                    .child(board)
+                    .child(agents),
             )
             .child(
                 div()
@@ -783,9 +1050,19 @@ fn state_color(state: TaskState) -> u32 {
         TaskState::Queued => 0x6b7a8f,
         TaskState::Running => ACCENT,
         TaskState::AwaitingCompletion => WARN,
+        TaskState::AwaitingHuman => WARN,
         TaskState::Verifying => 0x9b7fd4,
         TaskState::Completed => OK,
         TaskState::Failed => BAD,
+    }
+}
+
+/// The terminal reason as the card shows it: its Chinese label, when this
+/// build knows one, with the recorded reason kept next to it.
+fn reason_text(reason: &str) -> String {
+    match reason_label(reason) {
+        Some(label) => format!("{label}（{reason}）"),
+        None => reason.to_string(),
     }
 }
 
